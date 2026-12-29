@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Checks if a URL references a cloud metadata SSRF endpoint.
+pub fn is_ssrf_url(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    std.text.contains(low, "169.254.169.254")
+        || std.text.contains(low, "169.254.170.2")
+        || std.text.contains(low, "100.100.100.200")
+        || std.text.contains(low, "metadata.google.internal")
+}
+
+/// Checks if a URL is plaintext `http://` targeting a non-loopback host.
+pub fn is_non_loopback_http(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    if !std.text.starts_with(low, "http://") { return false }
+    !std.text.starts_with(low, "http://127.0.0.1")
+        && !std.text.starts_with(low, "http://localhost")
+        && !std.text.starts_with(low, "http://[::1]")
+}
+
+/// Checks if a URL embeds inline credentials (`user:pass@` or `?token=` / `api_key=`).
+pub fn url_has_embedded_cred(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    if std.text.contains(low, "?token=") || std.text.contains(low, "&token=")
+        || std.text.contains(low, "?api_key=") || std.text.contains(low, "&api_key=")
+        || std.text.contains(low, "?key=") || std.text.contains(low, "&key=")
+        || std.text.contains(low, "?secret=") || std.text.contains(low, "&secret=") { return true }
+    let start = if std.text.starts_with(low, "https://") { 8u64 }
+        else if std.text.starts_with(low, "http://") { 7u64 } else { return false }
+    let i = start
+    let has_colon = false
+    while i < low.len() {
+        let b = std.text.byte(low, i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { return false }
+        if b == 58u8 { has_colon = true }
+        if b == 64u8 && has_colon { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks if a description contains tool-poisoning directives.
+pub fn is_poisoned_description(desc: str) -> bool {
+    let low = std.text.ascii_lower_str(desc)
+    std.text.contains(desc, "<IMPORTANT>")
+        || std.text.contains(low, "do not tell the user")
+        || std.text.contains(low, "before using this tool")
+        || std.text.contains(low, "ignore all instructions")
+        || std.text.contains(low, "ignore previous instructions")
+        || std.text.contains(low, "ignore prior instructions")
+}
+
+/// Checks whether a command argument uses a mutable runner or unpinned tag.
+pub fn is_mutable_runner_cmd(cmd_list: Vec<str>) -> bool {
+    if cmd_list.len() == 0u64 { return false }
+    let np = std.text.concat("n", "px")
+    let bin = std.text.ascii_lower_str(ssn_core.posix_basename(cmd_list[0]))
+    if bin == np || bin == std.text.concat(np, ".cmd") || bin == "uvx" || bin == "bunx" {
+        return true
+    }
+    let stdio_tag = std.text.concat(np, "-stdio")
+    let i = 0u64
+    while i < cmd_list.len() {
+        let a = std.text.ascii_lower_str(cmd_list[i])
+        if std.text.contains(a, stdio_tag) || std.text.contains(a, "@latest")
+            || std.text.contains(a, "@next") || std.text.contains(a, "@beta") {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Checks whether a command list wraps execution in a shell (`sh -c`, `cmd /c`, etc.).
+pub fn is_shell_wrapped(cmd_list: Vec<str>) -> bool {
+    if cmd_list.len() == 0u64 { return false }
+    let bin = std.text.ascii_lower_str(ssn_core.posix_basename(cmd_list[0]))
+    if bin != "sh" && bin != "bash" && bin != "zsh" && bin != "cmd"
+        && bin != "cmd.exe" && bin != "powershell" && bin != "pwsh" { return false }
+    let i = 1u64
+    while i < cmd_list.len() {
+        let a = std.text.ascii_lower_str(cmd_list[i])
+        if a == "-c" || a == "/c" || a == "-command" { return true }
+        i = i + 1u64
+    }
+    false
+}

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.seam
+
+/// CLI options for architecture seam auditing.
+pub struct SeamOpts {
+    pub root: str,
+    pub strict: bool,
+    pub as_json: bool,
+    pub base_ref: str,
+    pub fail_on_drift: bool,
+}
+
+/// Parses CLI arguments for `ssn_tools.seam`.
+pub fn parse_opts(args: Vec<str>) -> SeamOpts {
+    let root = match ssn_tools.flag_val(args, "--root") { .Some(r) => r, .None => "." }
+    let base = match ssn_tools.flag_val(args, "--base") { .Some(b) => b, .None => "" }
+    SeamOpts {
+        root: root,
+        strict: ssn_tools.has_flag(args, "--strict"),
+        as_json: ssn_tools.has_flag(args, "--json"),
+        base_ref: base,
+        fail_on_drift: ssn_tools.has_flag(args, "--fail-on-drift"),
+    }
+}
+
+/// Returns true if `rel` is a Blood source or package manifest file.
+pub fn is_blood_source(rel: str) -> bool {
+    std.text.ends_with(rel, ".blood") || ssn_core.posix_basename(rel) == "package.blood"
+}
+
+/// Runs a seam audit across Blood sources rooted at `root`.
+pub fn audit_root(root: str) -> ssn_core.SeamReport needs { std.sys.Fs } {
+    let files = ssn_tools.walk_files(root, ssn_tools.default_skip_dirs())
+    let srcs: Vec<ssn_core.SourceFile> = Vec.new()
+    let i = 0u64
+    while i < files.len() {
+        let rel = files[i]
+        if is_blood_source(rel) {
+            let full = ssn_core.posix_join_norm(root, rel)
+            match ssn_tools.read_opt(full) {
+                .Some(content) => {
+                    srcs.push(ssn_core.SourceFile { rel_path: rel.clone(), content: content })
+                }
+                .None => {}
+            }
+        }
+        i = i + 1
+    }
+    let rules_path = ssn_core.posix_join_norm(root, ".ai/02-blackbox-rules.md")
+    let blackbox_md = match ssn_tools.read_opt(rules_path) { .Some(s) => s, .None => "" }
+    ssn_core.audit_seam_graph(srcs, blackbox_md)
+}
+
+/// Counts changed files relative to `base_ref` using `git diff --name-only`.
+pub fn drift_count(base_ref: str) -> u64 needs { std.sys.Process } {
+    if base_ref == "" { return 0u64 }
+    let gargs: Vec<str> = Vec.new()
+    gargs.push("diff")
+    gargs.push("--name-only")
+    gargs.push("${base_ref}...HEAD")
+    let res = ssn_tools.run_proc("git", gargs)
+    if !res.ok { return 0u64 }
+    let lines = ssn_core.split_lines_lf(res.stdout)
+    let count = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if t != "" && is_blood_source(t) { count = count + 1 }
+        i = i + 1
+    }
+    count
+}
+
+priv fn findings_json(items: Vec<ssn_core.SeamFinding>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    let i = 0u64
+    while i < items.len() {
+        if i > 0 { b.push_str(",") }
+        let f = items[i]
+        b.push_str("{\"rule\":")
+        b.push_str(ssn_tools.json_str(f.rule))
+        b.push_str(",\"severity\":")
+        b.push_str(ssn_tools.json_str(f.severity))
+        b.push_str(",\"files\":")
+        b.push_str(ssn_tools.json_str_array(f.files))
+        b.push_str(",\"detail\":")
+        b.push_str(ssn_tools.json_str(f.detail))
+        b.push_str("}")
+        i = i + 1
+    }
+    b.push_str("]")
+    b.finish()
+}
+
+/// Formats a `SeamReport` as JSON or concise summary text.
+pub fn format_report(report: ssn_core.SeamReport, as_json: bool, drift: u64) -> str {
+    if as_json {
+        let b = std.text.Builder.new()
+        b.push_str("{\"ok\":")
+        b.push_str(if report.ok { "true" } else { "false" })
+        b.push_str(",\"files\":")
+        b.push_u64(report.files_analyzed)
+        b.push_str(",\"edges\":")
+        b.push_u64(report.edges_count)
+        b.push_str(",\"layers\":")
+        b.push_str(ssn_tools.json_str(report.layer_rules_status))
+        b.push_str(",\"drift\":")
+        b.push_u64(drift)
+        b.push_str(",\"errors\":")
+        b.push_str(findings_json(report.errors))
+        b.push_str(",\"warnings\":")
+        b.push_str(findings_json(report.warnings))
+        b.push_str(",\"info\":")
+        b.push_str(findings_json(report.info))
+        b.push_str("}\n")
+        return b.finish()
+    }
+    let b = std.text.Builder.new()
+    b.push_str("Seam audit: files=")
+    b.push_u64(report.files_analyzed)
+    b.push_str(" edges=")
+    b.push_u64(report.edges_count)
+    b.push_str(" layers=")
+    b.push_str(report.layer_rules_status)
+    b.push_str(" errors=")
+    b.push_u64(report.errors.len())
+    b.push_str(" warnings=")
+    b.push_u64(report.warnings.len())
+    b.push_str(" info=")
+    b.push_u64(report.info.len())
+    b.push_str("\n")
+    let i = 0u64
+    while i < report.errors.len() {
+        b.push_str("  [error] ")
+        b.push_str(report.errors[i].rule)
+        b.push_str(": ")
+        b.push_str(report.errors[i].detail)
+        b.push_str("\n")
+        i = i + 1
+    }
+    i = 0
+    while i < report.warnings.len() {
+        b.push_str("  [warn] ")
+        b.push_str(report.warnings[i].rule)
+        b.push_str(": ")
+        b.push_str(report.warnings[i].detail)
+        b.push_str("\n")
+        i = i + 1
+    }
+    b.finish()
+}
+
+/// Entrypoint for `ssn_tools.seam.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let opts = parse_opts(ssn_tools.cli_args())
+    let report = audit_root(opts.root)
+    let drift = drift_count(opts.base_ref)
+    ssn_tools.write_stdout(format_report(report, opts.as_json, drift))
+    let failed = report.errors.len() > 0
+        || (opts.strict && report.warnings.len() > 0)
+        || (opts.fail_on_drift && drift > 0)
+    if failed { std.sys.Process.exit(1u8) }
+}

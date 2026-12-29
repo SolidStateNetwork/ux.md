@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Single technical SEO finding from HTML inspection.
+pub struct SeoIssue {
+    pub rule: str,
+    pub detail: str,
+}
+
+/// Result of offline HTML technical SEO evaluation.
+pub struct SeoReport {
+    pub ok: bool,
+    pub score: u64,
+    pub issues: Vec<SeoIssue>,
+}
+
+/// Parses a `#RGB` or `#RRGGBB` hex color into `(r, g, b)` channels in `0.0..255.0`.
+priv fn parse_hex_rgb(raw: str) -> (f64, f64, f64) {
+    let s = std.text.trim(raw)
+    if std.text.starts_with(s, "#") { s = slice_bytes(s, 1, s.len()) }
+    if s.len() == 3 {
+        let r = hex_val(std.text.byte(s, 0))
+        let g = hex_val(std.text.byte(s, 1))
+        let b = hex_val(std.text.byte(s, 2))
+        return ((r * 17u8).to_f64(), (g * 17u8).to_f64(), (b * 17u8).to_f64())
+    }
+    if s.len() >= 6 {
+        let r = (hex_val(std.text.byte(s, 0)) << 4u8) | hex_val(std.text.byte(s, 1))
+        let g = (hex_val(std.text.byte(s, 2)) << 4u8) | hex_val(std.text.byte(s, 3))
+        let b = (hex_val(std.text.byte(s, 4)) << 4u8) | hex_val(std.text.byte(s, 5))
+        return (r.to_f64(), g.to_f64(), b.to_f64())
+    }
+    (0.0, 0.0, 0.0)
+}
+
+/// Linearizes an sRGB channel (0..255) per WCAG 2.1.
+priv fn srgb_lin(c: f64) -> f64 {
+    let s = if c < 0.0 { 0.0 } else if c > 255.0 { 1.0 } else { c / 255.0 }
+    if s <= 0.03928 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// Computes WCAG 2.1 relative luminance for an RGB color.
+priv fn rel_luminance(rgb: (f64, f64, f64)) -> f64 {
+    let (r, g, b) = rgb
+    0.2126 * srgb_lin(r) + 0.7152 * srgb_lin(g) + 0.0722 * srgb_lin(b)
+}
+
+/// Computes WCAG 2.1 contrast ratio rounded to 2 decimal places (`1.00..21.00`).
+pub fn contrast_ratio(fg_hex: str, bg_hex: str) -> f64 {
+    let l1 = rel_luminance(parse_hex_rgb(fg_hex))
+    let l2 = rel_luminance(parse_hex_rgb(bg_hex))
+    let hi = if l1 >= l2 { l1 } else { l2 }
+    let lo = if l1 >= l2 { l2 } else { l1 }
+    let ratio = (hi + 0.05) / (lo + 0.05)
+    std.f64.round(ratio * 100.0) / 100.0
+}
+
+/// Extracts inner text between `<tag...>` and `</tag>` case-insensitively.
+priv fn extract_tag_text(html_low: str, html_raw: str, open_pfx: str, close_tag: str) -> str {
+    match find_from_opt(html_low, open_pfx, 0) {
+        .None => "",
+        .Some(start) => match find_from_opt(html_low, ">", start) {
+            .None => "",
+            .Some(gt) => match find_from_opt(html_low, close_tag, gt + 1) {
+                .None => "",
+                .Some(end) => std.text.trim(slice_bytes(html_raw, gt + 1, end)),
+            },
+        },
+    }
+}
+
+/// Extracts an attribute value (`name="..."` or `name='...'`) inside a tag slice.
+priv fn extract_attr(tag_low: str, tag_raw: str, attr: str) -> str {
+    let needle = std.text.concat(attr, "=")
+    match find_from_opt(tag_low, needle, 0) {
+        .None => "",
+        .Some(idx) => {
+            let p = idx + needle.len()
+            if p >= tag_raw.len() { return "" }
+            let q = std.text.byte(tag_raw, p)
+            if q == 34u8 || q == 39u8 {
+                let j = p + 1
+                while j < tag_raw.len() && std.text.byte(tag_raw, j) != q { j = j + 1 }
+                std.text.trim(slice_bytes(tag_raw, p + 1, j))
+            } else { "" }
+        },
+    }
+}
+
+/// Finds a `<meta ...>` tag containing `match_needle` and returns its `content` attribute.
+priv fn find_meta_content(html_low: str, html_raw: str, match_needle: str) -> str {
+    let pos = 0u64
+    while pos < html_low.len() {
+        match find_from_opt(html_low, "<meta", pos) {
+            .None => { return "" }
+            .Some(s) => match find_from_opt(html_low, ">", s) {
+                .None => { return "" }
+                .Some(e) => {
+                    let t_low = slice_bytes(html_low, s, e + 1)
+                    if std.text.contains(t_low, match_needle) {
+                        return extract_attr(t_low, slice_bytes(html_raw, s, e + 1), "content")
+                    }
+                    pos = e + 1
+                },
+            },
+        }
+    }
+    ""
+}
+
+/// Evaluates basic technical SEO compliance directly from static HTML text.
+pub fn evaluate_seo_html(html_text: str) -> SeoReport {
+    let low = std.text.ascii_lower_str(html_text)
+    let issues = Vec.new()
+    let lang = match find_from_opt(low, "<html", 0) {
+        .None => "",
+        .Some(s) => match find_from_opt(low, ">", s) {
+            .None => "",
+            .Some(e) => extract_attr(slice_bytes(low, s, e + 1), slice_bytes(html_text, s, e + 1), "lang"),
+        },
+    }
+    if lang.len() < 2 { issues.push(SeoIssue { rule: "html-lang", detail: "Missing or invalid <html lang> attribute" }) }
+    let title = extract_tag_text(low, html_text, "<title", "</title>")
+    if title.len() < 10 || title.len() > 70 { issues.push(SeoIssue { rule: "title-length", detail: "Document title length outside 10..70 chars" }) }
+    let desc = find_meta_content(low, html_text, "name=\"description\"")
+    if desc == "" { desc = find_meta_content(low, html_text, "name='description'") }
+    if desc.len() < 50 || desc.len() > 170 { issues.push(SeoIssue { rule: "meta-description", detail: "Meta description length outside 50..170 chars" }) }
+    let vp = find_meta_content(low, html_text, "name=\"viewport\"")
+    if vp == "" { vp = find_meta_content(low, html_text, "name='viewport'") }
+    if vp == "" { issues.push(SeoIssue { rule: "meta-viewport", detail: "Missing <meta name=\"viewport\">" }) }
+    let robots = std.text.ascii_lower_str(find_meta_content(low, html_text, "name=\"robots\""))
+    if std.text.contains(robots, "noindex") { issues.push(SeoIssue { rule: "robots-noindex", detail: "Indexing blocked by robots noindex directive" }) }
+    let h1_count = std.text.count(low, "<h1")
+    if h1_count != 1 { issues.push(SeoIssue { rule: "h1-count", detail: "Expected exactly 1 <h1> element" }) }
+    let penalty = issues.len() * 10
+    let score = if penalty >= 100 { 0u64 } else { 100u64 - penalty }
+    SeoReport { ok: issues.len() == 0, score: score, issues: issues }
+}
+
+/// Sanitizes a showcase card ID into safe `[A-Za-z0-9._-]` characters with fallback.
+pub fn sanitize_card_id(raw: str, fallback: str) -> str {
+    let trimmed = std.text.trim(raw)
+    let b = std.text.Builder.new()
+    let prev_dash = false
+    let i = 0u64
+    while i < trimmed.len() {
+        let ch = std.text.byte(trimmed, i)
+        if is_alnum(ch) || ch == 95u8 {
+            b.push_byte(ch); prev_dash = false
+        } else if ch == 46u8 {
+            if i + 1 < trimmed.len() && std.text.byte(trimmed, i + 1) == 46u8 {
+                if !prev_dash { b.push_str("-"); prev_dash = true }
+                while i + 1 < trimmed.len() && std.text.byte(trimmed, i + 1) == 46u8 { i = i + 1 }
+            } else { b.push_byte(ch); prev_dash = false }
+        } else {
+            if !prev_dash { b.push_str("-"); prev_dash = true }
+        }
+        i = i + 1
+    }
+    let cleaned = b.finish()
+    while cleaned.len() > 0 && (std.text.starts_with(cleaned, "-") || std.text.starts_with(cleaned, ".")) {
+        cleaned = slice_bytes(cleaned, 1, cleaned.len())
+    }
+    while cleaned.len() > 0 && (std.text.ends_with(cleaned, "-") || std.text.ends_with(cleaned, ".")) {
+        cleaned = slice_bytes(cleaned, 0, cleaned.len() - 1)
+    }
+    if cleaned == "" { fallback } else { cleaned }
+}
+
+/// Renders an offline 16:9 SSN showcase card HTML document with escaped title/subtitle.
+pub fn render_showcase_card_html(title: str, subtitle: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>")
+    b.push_str(html.escape_text(title))
+    b.push_str("</title><style>*{box-sizing:border-box;margin:0;padding:0}body{width:1600px;height:900px;background:#090D16;color:#F8FAFC;font-family:system-ui,sans-serif;padding:64px;display:flex;flex-direction:column;justify-content:space-between}.eyebrow{font-size:15px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:#38BDF8;margin-bottom:14px}h1{font-size:52px;line-height:1.12;margin-bottom:16px}.subtitle{font-size:22px;line-height:1.45;color:#94A3B8;max-width:70ch}footer{display:flex;justify-content:space-between;font-size:15px;color:#94A3B8;padding-top:20px;border-top:1px solid #1E293B}</style></head><body><header><div class=\"eyebrow\">SolidStateNetwork</div><h1>")
+    b.push_str(html.escape_text(title))
+    b.push_str("</h1>")
+    if subtitle != "" { b.push_str("<p class=\"subtitle\">"); b.push_str(html.escape_text(subtitle)); b.push_str("</p>") }
+    b.push_str("</header><footer><span>SolidStateNetwork</span><span>Offline Showcase Card</span></footer></body></html>")
+    b.finish()
+}

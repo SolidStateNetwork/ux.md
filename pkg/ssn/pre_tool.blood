@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.hooks.pre_tool
+
+priv fn to_rel(root: str, target: str) -> str {
+    let norm_r = std.text.replace(root, "\\", "/")
+    let norm_t = std.text.replace(target, "\\", "/")
+    if std.text.starts_with(norm_t, std.text.concat(norm_r, "/")) {
+        return ssn_core.slice_bytes(norm_t, norm_r.len() + 1u64, norm_t.len())
+    }
+    while std.text.starts_with(norm_t, "./") { norm_t = ssn_core.slice_bytes(norm_t, 2u64, norm_t.len()) }
+    norm_t
+}
+
+priv fn matches_any_glob(rel: str, patterns: Vec<str>) -> bool {
+    let i = 0u64
+    while i < patterns.len() {
+        if ssn_core.glob_match(patterns[i], rel) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Evaluates a single `PreToolUse` JSON payload against SSN guardrails.
+pub fn evaluate_pre_tool(
+    raw_json: str,
+    rt: ssn.HookRuntime,
+    root_override: str,
+    home_dir: str,
+) -> ssn.HookDecision needs { std.sys.Fs } {
+    if rt.profile == "off" { return ssn.hook_allow() }
+    let trimmed = std.text.trim(raw_json)
+    let parsed = if trimmed == "" {
+        std.json.Value.Null
+    } else {
+        match try std.json.Value.parse(trimmed) {
+            .Ok(v) => v,
+            .Err(_) => { return ssn.hook_deny("pre:stdin", "Malformed PreToolUse JSON input; failing closed.") },
+        }
+    }
+    let ev = ssn.normalize_hook_input(parsed, rt.harness, root_override)
+    let root = if root_override != "" { root_override.clone() } else { ev.cwd }
+    let all_profs: Vec<str> = ["minimal", "standard", "strict"]
+    let cfg_profs: Vec<str> = ["standard", "strict"]
+
+    if rt.mode == "research" && (ev.kind == "write" || ev.kind == "edit")
+        && ssn.is_hook_active("pre:research-readonly", rt, all_profs) {
+        return ssn.hook_deny("pre:research-readonly", "File modifications are blocked while SSN_MODE=research is active.")
+    }
+
+    if (ev.kind == "write" || ev.kind == "edit")
+        && ssn.is_hook_active("pre:config-protection", rt, cfg_profs) {
+        let high_risk: Vec<str> = if rt.profile == "strict" {
+            let agents_md = ssn.read_text_safe(ssn.join_path(root, "AGENTS.md"), 524288u64) ?? ""
+            ssn_core.parse_dev_profile(agents_md).high_risk
+        } else { Vec.new() }
+        let i = 0u64
+        while i < ev.target_paths.len() {
+            let target = ev.target_paths[i]
+            let full = if std.text.starts_with(target, "/") { target.clone() } else { ssn.join_path(root, target) }
+            let rel = to_rel(root, target)
+            let base = ssn_core.posix_basename(full)
+            if ssn_core.is_protected_config_name(base) && ssn.path_exists(full) {
+                return ssn.hook_deny("pre:config-protection", std.text.concat("Modifying existing linter/formatter configuration (", std.text.concat(base, ") is blocked.")))
+            }
+            if high_risk.len() > 0u64 && !std.text.starts_with(rel, "..") && matches_any_glob(rel, high_risk) && ssn.path_exists(full) {
+                return ssn.hook_deny("pre:config-protection", std.text.concat("Modifying high-risk governance file (", std.text.concat(rel, ") is blocked under strict hook profile.")))
+            }
+            i = i + 1u64
+        }
+    }
+
+    if ev.kind == "shell" && ssn.is_hook_active("pre:shell-guard", rt, all_profs) {
+        match ssn_core.inspect_shell_command(ev.command, root, home_dir) {
+            .Some(reason) => { return ssn.hook_deny("pre:shell-guard", reason) },
+            .None => {},
+        }
+    }
+
+    ssn.hook_allow()
+}
+
+/// PreToolUse hook entrypoint (`ssn.hooks.pre_tool.main`).
+pub fn main() {
+    provide { std.sys.Host } {
+        let rt = ssn.resolve_hook_runtime(std.os.args())
+        if rt.profile == "off" {
+            ssn.emit_hook_response(ssn.format_pre_tool_response(ssn.hook_allow(), rt.harness))
+            return
+        }
+        let (raw, truncated) = ssn.read_bounded_stdin(1048576u64)
+        if truncated {
+            ssn.emit_hook_response(ssn.format_pre_tool_response(ssn.hook_deny("pre:stdin", "Hook stdin exceeded 1 MiB limit; failing closed."), rt.harness))
+            return
+        }
+        let cwd = ssn.resolve_cwd()
+        let home = std.sys.home_dir() ?? ""
+        let dec = evaluate_pre_tool(raw, rt, cwd, home)
+        ssn.emit_hook_response(ssn.format_pre_tool_response(dec, rt.harness))
+    }
+}

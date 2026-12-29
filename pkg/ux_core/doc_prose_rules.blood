@@ -1,0 +1,89 @@
+namespace ux_core
+
+// Prose placeholder and vague-phrase detection helpers for UX.md validation.
+
+priv fn is_upper_byte(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn has_marker_at(raw: str, pos: u64, word: str) -> bool {
+    let n: u64 = std.text.len(raw)
+    let wn: u64 = std.text.len(word)
+    if pos + wn > n { return false }
+    if pos > 0 && is_word_byte(std.text.byte(raw, pos - 1)) { return false }
+    let j: u64 = 0
+    while j < wn {
+        if std.text.byte(raw, pos + j) != std.text.byte(word, j) { return false }
+        j = j + 1
+    }
+    let after: u64 = pos + wn
+    if after < n && std.text.byte(raw, after) == 58 { return true }
+    if after < n && is_word_byte(std.text.byte(raw, after)) { return false }
+    let k: u64 = after
+    let saw_ws: bool = false
+    while k < n && is_ws_byte(std.text.byte(raw, k)) { saw_ws = true; k = k + 1 }
+    saw_ws && k < n && is_upper_byte(std.text.byte(raw, k))
+}
+
+priv fn has_bracket_placeholder(raw: str) -> bool {
+    let n: u64 = std.text.len(raw)
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(raw, i) == 91 {
+            let j: u64 = i + 1
+            while j < n && is_ws_byte(std.text.byte(raw, j)) { j = j + 1 }
+            let e: u64 = j
+            while e < n && is_word_byte(std.text.byte(raw, e)) { e = e + 1 }
+            let tok: str = slice_str(raw, j, e)
+            let k: u64 = e
+            while k < n && is_ws_byte(std.text.byte(raw, k)) { k = k + 1 }
+            if k < n && std.text.byte(raw, k) == 93 {
+                if tok == "PROJECT_NAME" || tok == "APP_SHELL_TYPE" || tok == "TBD" || tok == "TODO" {
+                    return true
+                }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn has_placeholder_marker(raw: str) -> bool {
+    let n: u64 = std.text.len(raw)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = std.text.byte(raw, i)
+        if b == 84 || b == 70 {
+            if has_marker_at(raw, i, "TODO") || has_marker_at(raw, i, "TBD") || has_marker_at(raw, i, "FIXME") {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    has_bracket_placeholder(raw)
+}
+
+pub fn check_vague_regex(raw: str, pattern: str) -> bool {
+    let opts: regex.CompileOptions = regex.CompileOptions {}
+    try {
+        let m: regex.Matcher = regex.Matcher.compile(pattern, opts)?
+        regex.is_match(m, raw)
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+pub fn check_prose_rules(raw: str, mut findings: Vec<Finding>) {
+    if has_placeholder_marker(raw) {
+        findings.push(Finding { rule: "vague-prose", severity: .Error, section: .None, message: "Document contains unresolved TODO/TBD/template placeholders." })
+    }
+    if check_vague_regex(raw, "(?i)\\bmodals?\\s+for\\s+(?:small|simple)\\s+forms\\b") {
+        findings.push(Finding { rule: "vague-prose", severity: .Warning, section: .None, message: "Ambiguous phrase detected: modals for small forms." })
+    }
+    if check_vague_regex(raw, "(?i)\\b(?:clean|modern|sleek)\\s+and\\s+(?:modern|clean|intuitive)\\s+(?:layout|design|ui)\\b") {
+        findings.push(Finding { rule: "vague-prose", severity: .Warning, section: .None, message: "Ambiguous phrase detected: clean and modern layout." })
+    }
+    if check_vague_regex(raw, "(?i)\\bspinner\\s+on\\s+slow\\s+requests\\b") {
+        findings.push(Finding { rule: "vague-prose", severity: .Warning, section: .None, message: "Ambiguous phrase detected: show a spinner on slow requests." })
+    }
+}

@@ -1,0 +1,207 @@
+namespace ux
+
+// Blood source-code contract validator (5 rules for --check-code).
+
+priv fn push_code_finding(
+    mut findings: Vec<ux_core.Finding>,
+    rule: str,
+    sev: ux_core.Severity,
+    section: str,
+    msg: str,
+) {
+    findings.push(ux_core.Finding {
+        rule: rule.clone(),
+        severity: sev,
+        section: .Some(section.clone()),
+        message: msg.clone(),
+    })
+}
+
+priv fn is_route_module(rel_path: str) -> bool {
+    std.text.starts_with(rel_path, "src/views/")
+        || std.text.starts_with(rel_path, "src/routes/")
+        || std.text.starts_with(rel_path, "views/")
+        || std.text.starts_with(rel_path, "routes/")
+}
+
+priv fn has_route_dir(base_dir: str) -> bool needs { std.sys.Fs } {
+    dir_exists(join_path(base_dir, "src/views"))
+        || dir_exists(join_path(base_dir, "src/routes"))
+        || dir_exists(join_path(base_dir, "views"))
+        || dir_exists(join_path(base_dir, "routes"))
+}
+
+priv fn file_declares_any_primitive(content: str, prims: view Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < prims.len() {
+        if std.text.contains(content, ux_core.str_at(prims, i)) { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn line_has_dead_handler(line: str) -> bool {
+    let lc: str = ux_core.to_ascii_lower(line)
+    if std.text.contains(lc, "href=\"#\"") || std.text.contains(lc, "href='#'") { return true }
+    if std.text.contains(lc, "javascript:void(0)") { return true }
+    if std.text.contains(lc, "on_click")
+        && (std.text.contains(lc, ".noop") || std.text.contains(lc, "=> {}") || std.text.contains(lc, "=>{}")) {
+        return true
+    }
+    if std.text.contains(lc, "onclick") && (std.text.contains(lc, "=> {}") || std.text.contains(lc, "=>{}")) {
+        return true
+    }
+    false
+}
+
+priv fn parse_leading_u64(s: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() && !ux_core.is_digit_byte(s.byte(i)) {
+        if s.byte(i) == '-' { return .None }
+        i = i + 1
+    }
+    if i >= s.len() { return .None }
+    let val: u64 = 0
+    while i < s.len() && ux_core.is_digit_byte(s.byte(i)) {
+        val = val * 10 + (s.byte(i).to_u64() - 48)
+        i = i + 1
+    }
+    .Some(val)
+}
+
+priv fn extract_rogue_z(line: str, max_z: u64) -> Option<u64> {
+    let lc: str = ux_core.to_ascii_lower(line)
+    match find_sub(lc, "//") {
+        .Some(idx) => {
+            if idx == 0 { return .None }
+            lc = ux_core.slice_str(lc, 0, idx)
+        },
+        .None => {},
+    }
+    let marker: str = if std.text.contains(lc, "z_index") { "z_index" }
+        else if std.text.contains(lc, "z-index") { "z-index" }
+        else if std.text.contains(lc, "zindex") { "zindex" }
+        else { return .None }
+    match find_sub(lc, marker) {
+        .None => .None,
+        .Some(idx) => {
+            let after: str = ux_core.slice_str(lc, idx + marker.len(), lc.len())
+            if !std.text.contains(after, ":") && !std.text.contains(after, "=") { return .None }
+            match parse_leading_u64(after) {
+                .Some(n) => if n > max_z { .Some(n) } else { .None },
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn check_single_file(
+    base_dir: str,
+    full_path: str,
+    content: str,
+    config: view ux_core.UxConfig,
+    mut findings: Vec<ux_core.Finding>,
+    mut code_routes: Vec<str>,
+) {
+    let rel: str = strip_prefix_dir(base_dir, full_path)
+    let is_tokens: bool = base_name(full_path) == "ux_tokens.blood"
+    discover_routes_in_text(content, mut code_routes)
+    match file_based_route(base_dir, full_path) {
+        .Some(r) => ux_core.vec_push_unique(mut code_routes, r),
+        .None => {},
+    }
+    if is_route_module(rel) && config.layout_primitives.len() > 0 {
+        if !file_declares_any_primitive(content, config.layout_primitives) {
+            push_code_finding(
+                mut findings,
+                "missing-layout-primitive",
+                .Warning,
+                "10. Layout Primitives & Code Contract",
+                "${rel} does not reference any declared Blood layout primitive (AppShell, PageHeader, PageSection, DataStateBoundary).",
+            )
+        }
+    }
+    let max_z: u64 = config.z_index_scale.tooltip
+    let max_z_s: str = ux_core.u64_to_str(max_z)
+    let lines: Vec<str> = ux_core.split_lines_lf(content)
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = ux_core.str_at(lines, i)
+        let ln_s: str = ux_core.u64_to_str(i + 1)
+        if line_has_dead_handler(line) {
+            push_code_finding(
+                mut findings,
+                "dead-handler",
+                .Warning,
+                "5. Interaction Flows & Error Recovery",
+                "${rel}:${ln_s} contains a dead/no-op handler pattern.",
+            )
+        }
+        if !is_tokens {
+            match extract_rogue_z(line, max_z) {
+                .Some(z) => {
+                    let zs: str = ux_core.u64_to_str(z)
+                    push_code_finding(
+                        mut findings,
+                        "rogue-z-index",
+                        .Error,
+                        "1. App Shell & Spatial Hierarchy",
+                        "${rel}:${ln_s} uses hardcoded z-index ${zs} exceeding tooltip ceiling (${max_z_s}).",
+                    )
+                },
+                .None => {},
+            }
+        }
+        i = i + 1
+    }
+}
+
+pub fn check_code_contract(
+    source_dir: str,
+    doc_routes: view Vec<str>,
+    config: view ux_core.UxConfig,
+    mut findings: Vec<ux_core.Finding>,
+) needs { std.sys.Fs } {
+    if !dir_exists(source_dir) { return }
+    let files: Vec<str> = list_blood_files(source_dir, true)
+    let code_routes: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < files.len() {
+        let f: str = ux_core.str_at(files, i)
+        match read_text_opt(f) {
+            .Some(content) => check_single_file(source_dir, f, content, config, mut findings, mut code_routes),
+            .None => {},
+        }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < code_routes.len() {
+        let cr: str = ux_core.str_at(code_routes, j)
+        if !ux_core.vec_contains_str(doc_routes, cr) {
+            push_code_finding(
+                mut findings,
+                "route-parity",
+                .Error,
+                "4. Route Graph & Navigation Matrix",
+                "Code route \"${cr}\" is not declared in Section 4.",
+            )
+        }
+        j = j + 1
+    }
+    if has_route_dir(source_dir) {
+        let k: u64 = 0
+        while k < doc_routes.len() {
+            let dr: str = ux_core.str_at(doc_routes, k)
+            if !ux_core.vec_contains_str(code_routes, dr) {
+                push_code_finding(
+                    mut findings,
+                    "missing-code-route",
+                    .Warning,
+                    "4. Route Graph & Navigation Matrix",
+                    "Documented route \"${dr}\" was not found in .blood route modules.",
+                )
+            }
+            k = k + 1
+        }
+    }
+}

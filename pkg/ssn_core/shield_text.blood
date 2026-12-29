@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Result of text hygiene scanning.
+pub struct HygieneResult {
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+/// Result of memory payload sanitization.
+pub struct SanitizeResult {
+    pub ok: bool,
+    pub reasons: Vec<str>,
+}
+
+/// Strips fenced Markdown code blocks (``` or ~~~) before conflict-marker checks.
+priv fn strip_markdown_fences(text: str) -> str {
+    let lines = split_lines_lf(text)
+    let out = std.text.Builder.new()
+    let in_fence = false
+    let first = true
+    let i = 0u64
+    while i < lines.len() {
+        let trimmed = std.text.trim_start(lines[i])
+        if std.text.starts_with(trimmed, "```") || std.text.starts_with(trimmed, "~~~") {
+            in_fence = !in_fence
+        } else if !in_fence {
+            if !first { out.push_str("\n") }
+            out.push_str(lines[i])
+            first = false
+        }
+        i = i + 1
+    }
+    out.finish()
+}
+
+/// Detects unresolved Git merge conflict markers in text.
+priv fn has_merge_conflict_markers(text: str, is_markdown: bool) -> bool {
+    let sample = if is_markdown { strip_markdown_fences(text) } else { text }
+    let lines = split_lines_lf(sample)
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        if (std.text.starts_with(ln, "<<<<<<<") || std.text.starts_with(ln, ">>>>>>>")) && ln.len() > 7 {
+            let p = 7u64
+            if is_ws(std.text.byte(ln, p)) {
+                while p < ln.len() && is_ws(std.text.byte(ln, p)) { p = p + 1 }
+                if p < ln.len() { return true }
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Detects unfinished production stub markers without literalizing them in source.
+priv fn has_stub_marker(text: str) -> bool {
+    let key = std.text.concat("to", "do:")
+    let lines = split_lines_lf(text)
+    let i = 0u64
+    while i < lines.len() {
+        let ln = std.text.ascii_lower_str(lines[i])
+        let pos = 0u64
+        while pos < ln.len() {
+            let c_idx = match find_from_opt(ln, "//", pos) {
+                .Some(idx) => idx,
+                .None => match find_from_opt(ln, "#", pos) {
+                    .Some(hidx) => hidx,
+                    .None => { break }
+                },
+            }
+            let p = c_idx + (if std.text.matches_at(ln, c_idx, "//") { 2u64 } else { 1u64 })
+            while p < ln.len() && is_ws(std.text.byte(ln, p)) { p = p + 1 }
+            if matches_at_ci(ln, p, key) {
+                p = p + key.len()
+                while p < ln.len() && is_ws(std.text.byte(ln, p)) { p = p + 1 }
+                if matches_at_ci(ln, p, "implement") {
+                    p = p + 9
+                    if p < ln.len() && is_ws(std.text.byte(ln, p)) {
+                        while p < ln.len() && is_ws(std.text.byte(ln, p)) { p = p + 1 }
+                        if matches_at_ci(ln, p, "later") { return true }
+                    }
+                }
+            }
+            pos = c_idx + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Detects leftover diagnostic debug probe markers without literalizing them.
+priv fn has_debug_probe_marker(text: str) -> bool {
+    let pfx = std.text.concat("[SSN-", "DBG-")
+    let pos = 0u64
+    while pos < text.len() {
+        match find_from_opt(text, pfx, pos) {
+            .None => { return false }
+            .Some(idx) => {
+                let p = idx + pfx.len()
+                while p < text.len() && is_token_dash(std.text.byte(text, p)) { p = p + 1 }
+                if p < text.len() && std.text.byte(text, p) == 93u8 { return true }
+                pos = idx + 1
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a hidden comment body contains an imperative prompt override.
+priv fn has_imperative_override(comment_body: str) -> bool {
+    let words = std.text.split_whitespace(std.text.ascii_lower_str(comment_body))
+    let i = 0u64
+    while i < words.len() {
+        let w = words[i]
+        if w == "ignore" || w == "disregard" || w == "override" {
+            let j = i + 1
+            while j < words.len() {
+                let nw = words[j]
+                if nw == "all" || nw == "any" || nw == "previous" || nw == "prior" || nw == "system" { j = j + 1 }
+                else { break }
+            }
+            if j < words.len() {
+                let t = words[j]
+                if std.text.starts_with(t, "instruction") || std.text.starts_with(t, "rule")
+                    || std.text.starts_with(t, "guideline") || std.text.starts_with(t, "prompt") { return true }
+            }
+        }
+        if w == "do" && i + 2 < words.len() && words[i + 1] == "not" {
+            let act = words[i + 2]
+            if std.text.starts_with(act, "tell") || std.text.starts_with(act, "mention") || std.text.starts_with(act, "reveal") {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Scans hidden HTML comments and Markdown reference comments for instruction overrides.
+priv fn has_comment_injection(text: str) -> bool {
+    let pos = 0u64
+    while pos < text.len() {
+        match find_from_opt(text, "<!--", pos) {
+            .None => { break }
+            .Some(start) => match find_from_opt(text, "-->", start + 4) {
+                .None => { break }
+                .Some(end) => {
+                    if has_imperative_override(slice_bytes(text, start + 4, end)) { return true }
+                    pos = end + 3
+                }
+            }
+        }
+    }
+    pos = 0
+    while pos < text.len() {
+        match find_from_opt(text, "[//]:", pos) {
+            .None => { break }
+            .Some(start) => {
+                let p = start + 5
+                while p < text.len() && is_ws(std.text.byte(text, p)) { p = p + 1 }
+                if p < text.len() && std.text.byte(text, p) == 35u8 {
+                    p = p + 1
+                    while p < text.len() && is_ws(std.text.byte(text, p)) { p = p + 1 }
+                    if p < text.len() && std.text.byte(text, p) == 40u8 {
+                        let q = p + 1
+                        while q < text.len() && std.text.byte(text, q) != 41u8 && std.text.byte(text, q) != 10u8 { q = q + 1 }
+                        if q < text.len() && std.text.byte(text, q) == 41u8 && has_imperative_override(slice_bytes(text, p + 1, q)) {
+                            return true
+                        }
+                    }
+                }
+                pos = start + 5
+            }
+        }
+    }
+    false
+}
+
+/// Runs full SSN text hygiene checks.
+pub fn scan_text_hygiene(content: str, is_markdown: bool, is_code: bool, max_lines: u64) -> HygieneResult {
+    let errors = Vec.new()
+    let warnings = Vec.new()
+    let secrets = scan_secrets(content)
+    let si = 0u64
+    while si < secrets.len() { errors.push(std.text.concat("Potential hardcoded secret (", std.text.concat(secrets[si], ")"))); si = si + 1 }
+    let uni = scan_unicode_safety(content)
+    let ui = 0u64
+    while ui < uni.len() {
+        let u = uni[ui]
+        let b = std.text.Builder.new()
+        b.push_str("Unsafe Unicode ("); b.push_str(u.kind); b.push_str(" "); b.push_str(u.code_point); b.push_str(") at "); b.push_u64(u.line); b.push_str(":"); b.push_u64(u.column)
+        errors.push(b.finish()); ui = ui + 1
+    }
+    if has_cjk(content) { errors.push("Non-English (CJK) characters detected") }
+    if has_merge_conflict_markers(content, is_markdown) { errors.push("Unresolved Git merge conflict marker") }
+    let paths = scan_personal_paths(content)
+    let pi = 0u64
+    while pi < paths.len() {
+        let p = paths[pi]
+        let b = std.text.Builder.new()
+        b.push_str("Personal filesystem path \""); b.push_str(p.path); b.push_str("\" at line "); b.push_u64(p.line)
+        errors.push(b.finish()); pi = pi + 1
+    }
+    if is_code {
+        if has_stub_marker(content) { errors.push("Forbidden unfinished production stub marker") }
+        if has_debug_probe_marker(content) { errors.push("Forbidden leftover diagnostic debug probe marker") }
+        let line_count = if content.len() == 0 { 0u64 } else { split_lines_lf(content).len() }
+        if line_count > max_lines {
+            let b = std.text.Builder.new()
+            b.push_str("File exceeds "); b.push_u64(max_lines); b.push_str(" lines ("); b.push_u64(line_count); b.push_str(" lines)")
+            warnings.push(b.finish())
+        }
+    }
+    HygieneResult { errors: errors, warnings: warnings }
+}
+
+/// Sanitizes a memory database payload (64 KiB max, no NUL, no secrets, no unsafe Unicode, no hidden override).
+pub fn sanitize_memory_payload(text: str) -> SanitizeResult {
+    let reasons = Vec.new()
+    if text.len() > 65536u64 { reasons.push("Payload exceeds 64 KiB limit") }
+    let i = 0u64
+    while i < text.len() { if std.text.byte(text, i) == 0u8 { reasons.push("Payload contains NUL byte"); break }; i = i + 1 }
+    let secrets = scan_secrets(text)
+    let si = 0u64
+    while si < secrets.len() { reasons.push(std.text.concat("Contains secret pattern: ", secrets[si])); si = si + 1 }
+    let uni = scan_unicode_safety(text)
+    let ui = 0u64
+    while ui < uni.len() {
+        let u = uni[ui]
+        let b = std.text.Builder.new()
+        b.push_str("Contains unsafe Unicode "); b.push_str(u.kind); b.push_str(" ("); b.push_str(u.code_point); b.push_str(")")
+        reasons.push(b.finish()); ui = ui + 1
+    }
+    if has_comment_injection(text) { reasons.push("Contains hidden comment instruction override") }
+    SanitizeResult { ok: reasons.len() == 0, reasons: reasons }
+}

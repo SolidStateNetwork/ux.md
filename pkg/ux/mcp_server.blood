@@ -1,0 +1,218 @@
+namespace ux.mcp
+
+// Stdio MCP server supporting both Content-Length and JSONL framing via pkg/mcp.
+// Never writes to stderr.
+
+priv const SERVER_NAME: str = "ux-md"
+priv const SERVER_VERSION: str = "2.0.0"
+
+priv fn parse_content_length_header(header_text: str) -> Option<u64> {
+    let lines: Vec<str> = ux_core.split_lines_lf(header_text)
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = std.text.trim(ux_core.str_at(lines, i))
+        if std.text.starts_with(ux_core.to_ascii_lower(line), "content-length:") {
+            let raw_val: str = std.text.trim(ux_core.slice_str(line, 15, line.len()))
+            if raw_val.len() == 0 { return .None }
+            let n: u64 = 0
+            let j: u64 = 0
+            while j < raw_val.len() {
+                if !ux_core.is_digit_byte(raw_val.byte(j)) { return .None }
+                n = n * 10 + (raw_val.byte(j).to_u64() - 48)
+                j = j + 1
+            }
+            return .Some(n)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i + 1 < buf.len() {
+        if i + 3 < buf.len() && buf[i] == '\r' && buf[i + 1] == '\n'
+            && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some((i, i + 4))
+        }
+        if buf[i] == '\n' && buf[i + 1] == '\n' { return .Some((i, i + 2)) }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn consume_prefix(mut rx: std.bytes.Bytes, count: u64) {
+    let rem: u64 = rx.len() - count
+    let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    if rem > 0 { next.push_bytes(rx.view_range(count, rx.len())) }
+    rx.clear()
+    if rem > 0 { rx.push_bytes(next.view_of()) }
+}
+
+priv fn starts_with_content_length(buf: [u8]) -> bool {
+    if buf.len() < 15 { return false }
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15)
+    head.push_bytes(buf[0..15])
+    ux_core.eq_ci(head.into_str_lossy(), "content-length:")
+}
+
+priv fn write_raw_no_pipe(data: [u8]) -> bool needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out_or_broken_pipe(data) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn write_framed_reply(payload: [u8], use_cl: bool) -> bool needs { std.sys.Stdio } {
+    if use_cl {
+        let len_s: str = ux_core.u64_to_str(payload.len())
+        let hdr: Vec<u8> = std.bytes.of_str("Content-Length: ${len_s}\r\n\r\n")
+        if !write_raw_no_pipe(hdr.view_of()) { return false }
+        return write_raw_no_pipe(payload)
+    }
+    if !write_raw_no_pipe(payload) { return false }
+    let nl: Vec<u8> = std.bytes.of_str("\n")
+    write_raw_no_pipe(nl.view_of())
+}
+
+priv fn flush_frames(frames: view Vec<std.bytes.Bytes>, use_cl: bool) -> bool needs { std.sys.Stdio } {
+    let r: u64 = 0
+    while r < frames.len() {
+        match frames.get_view(r) {
+            .Some(frame) => { if !write_framed_reply(frame.view_of(), use_cl) { return false } },
+            .None => {},
+        }
+        r = r + 1
+    }
+    true
+}
+
+priv fn flush_outbound(obs: view Vec<mcp.Outbound>, use_cl: bool) -> bool needs { std.sys.Stdio } {
+    let r: u64 = 0
+    while r < obs.len() {
+        match obs.get_view(r) {
+            .Some(ob) => { if !write_framed_reply(ob.bytes.view_of(), use_cl) { return false } },
+            .None => {},
+        }
+        r = r + 1
+    }
+    true
+}
+
+/// Feeds one decoded JSON-RPC message into `session` and returns outbound frames.
+pub fn dispatch_message(
+    mut session: mcp.Session,
+    root_dir: str,
+    message: [u8],
+) -> Vec<std.bytes.Bytes> needs { std.sys.Fs } {
+    match session.feed(message) {
+        .Some(event) => match move event {
+            .CallTool(call) => {
+                let _ = session.reply_tool(call.id, ux.handle_mcp_tool(call.name, call.arguments_raw))
+            },
+            .ReadResource(req) => {
+                let _ = session.reply_resource_contents(req.id, ux.read_mcp_resource(root_dir, req.uri))
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let outbound: Vec<mcp.Outbound> = session.take_outbound()
+    let frames: Vec<std.bytes.Bytes> = Vec.new()
+    let i: u64 = 0
+    while i < outbound.len() {
+        match outbound.get_view(i) {
+            .Some(ob) => {
+                let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ob.bytes.len())
+                copy.push_bytes(ob.bytes.view_of())
+                frames.push(copy)
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    frames
+}
+
+priv fn process_rx_buffer(
+    mut rx: std.bytes.Bytes,
+    mut framer: mcp.LineFramer,
+    mut session: mcp.Session,
+    root_dir: str,
+    mut use_cl: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while rx.len() > 0 {
+        if starts_with_content_length(rx.view_of()) {
+            match find_header_end(rx.view_of()) {
+                .None => { return true },
+                .Some((hdr_end, body_start)) => {
+                    let hdr_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr_end)
+                    hdr_bytes.push_bytes(rx.view_range(0, hdr_end))
+                    match parse_content_length_header(hdr_bytes.into_str_lossy()) {
+                        .None => { consume_prefix(mut rx, body_start); session.reject_oversized() },
+                        .Some(content_len) => {
+                            if content_len > session.max_message_bytes() || rx.len() < body_start + content_len {
+                                return true
+                            }
+                            use_cl = true
+                            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content_len)
+                            body.push_bytes(rx.view_range(body_start, body_start + content_len))
+                            consume_prefix(mut rx, body_start + content_len)
+                            let replies: Vec<std.bytes.Bytes> = dispatch_message(mut session, root_dir, body.view_of())
+                            if !flush_frames(replies, true) { return false }
+                        },
+                    }
+                },
+            }
+        } else {
+            match framer.feed(rx.view_of(), mut line_buf) {
+                .Line(consumed) => {
+                    consume_prefix(mut rx, consumed)
+                    let replies: Vec<std.bytes.Bytes> = dispatch_message(mut session, root_dir, line_buf.view_of())
+                    if !flush_frames(replies, use_cl) { return false }
+                },
+                .TooLong(consumed) => {
+                    consume_prefix(mut rx, consumed)
+                    session.reject_oversized()
+                    if !flush_outbound(session.take_outbound(), use_cl) { return false }
+                },
+                .NeedMore => { rx.clear(); return true },
+            }
+        }
+    }
+    true
+}
+
+/// Runs the UX.md v1.0 MCP server loop over stdio.
+pub fn run_server() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root_dir: str = ux.find_repo_root(".")
+    let catalog: mcp.Catalog = match try ux.build_mcp_catalog(root_dir) { .Ok(c) => c, .Err(_) => { return 1 } }
+    let cfg: mcp.Session.Config = mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone())
+    let session: mcp.Session = match try mcp.Session.new(move cfg, move catalog) { .Ok(s) => s, .Err(_) => { return 1 } }
+    let framer: mcp.LineFramer = match try mcp.LineFramer.new(session.max_message_bytes()) { .Ok(f) => f, .Err(_) => { return 1 } }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    let use_cl: bool = false
+    let running: bool = true
+    while running {
+        chunk.clear()
+        let n: u64 = match try std.sys.Stdio.read_in(mut chunk) { .Ok(count) => count, .Err(_) => 0 }
+        if n == 0 {
+            let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+            if framer.finish_into(mut tail) is .Line {
+                let _ = flush_frames(dispatch_message(mut session, root_dir, tail.view_of()), use_cl)
+            }
+            running = false
+        } else {
+            rx.push_bytes(chunk.view_range(0, n))
+            running = process_rx_buffer(mut rx, mut framer, mut session, root_dir, mut use_cl)
+        }
+    }
+    0
+}
+
+/// Standalone MCP server entrypoint (`ux.mcp.main`).
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run_server() }
+}

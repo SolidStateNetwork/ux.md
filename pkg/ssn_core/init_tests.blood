@@ -1,0 +1,5 @@
+namespace ssn_core
+
+test "ssn_core version" {
+    assert version() == "1.0.0"
+}

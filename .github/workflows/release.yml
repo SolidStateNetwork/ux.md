@@ -1,0 +1,82 @@
+name: Build Native Blood Release Binaries
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and Upload Native Blood Binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood v0.0.26 toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.blood/toolchains/v0.0.26
+          key: blood-v0.0.26-${{ runner.os }}-${{ runner.arch }}-v2
+
+      - name: Install Blood v0.0.26 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_VER="0.0.26"
+          TARGET="linux-x86_64"
+          EXPECTED_SHA="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+          INSTALL_DIR="$HOME/.blood/toolchains/v${BLOOD_VER}"
+          if [ ! -x "${INSTALL_DIR}/blood" ]; then
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "$TMP_DIR"' EXIT
+            ARCHIVE="blood-${BLOOD_VER}-${TARGET}.tar.gz"
+            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+            echo "${EXPECTED_SHA}  ${TMP_DIR}/${ARCHIVE}" | sha256sum -c -
+            rm -rf "$INSTALL_DIR"
+            mkdir -p "$INSTALL_DIR"
+            tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Run strict checks and tests
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check --frozen
+          blood lint
+          blood test --all-reaching
+          for ex in examples/*/UX.md; do
+            blood run --read-only-store ux.cli.main -- validate "$ex" --strict
+          done
+
+      - name: Build native release binaries and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          blood build --release ux.cli.main -o release-artifacts/ux-md-linux-x86_64
+          blood build --release ux.mcp.main -o release-artifacts/ux-md-mcp-linux-x86_64
+          sha256sum release-artifacts/ux-md-linux-x86_64 release-artifacts/ux-md-mcp-linux-x86_64 | sed 's|release-artifacts/||' > release-artifacts/SHA256SUMS.txt
+
+      - name: Upload binaries to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ github.event.release.tag_name }}" \
+            release-artifacts/ux-md-linux-x86_64 \
+            release-artifacts/ux-md-mcp-linux-x86_64 \
+            release-artifacts/SHA256SUMS.txt \
+            --clobber

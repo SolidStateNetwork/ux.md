@@ -1,0 +1,31 @@
+{
+  "ssn-guardrails": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "blood run --read-only-store ssn.hooks.lifecycle.main -- --event=SessionStart --harness=antigravity",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_to_file|write_file|create_file|replace_file_content|multi_replace_file_content|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "blood run --read-only-store ssn.hooks.pre_tool.main -- --harness=antigravity",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "blood run --read-only-store ssn.hooks.lifecycle.main -- --event=Stop --harness=antigravity",
+        "timeout": 20
+      }
+    ]
+  }
+}

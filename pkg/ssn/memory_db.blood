@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Opens (and optionally creates) the WAL-mode FTS5 `bsqlite` memory database.
+pub fn open_memory_db(target: str, create_if_missing: bool) -> Result<Option<bsqlite.Database>, str> needs { std.sys.Fs } {
+    let (db_path, local_dir) = resolve_memory_db_path(target)?
+    if db_path != ":memory:" {
+        if !path_exists(db_path) {
+            if !create_if_missing { return .Ok(.None) }
+            let parent = ssn_core.posix_dirname(db_path)
+            let _mk = try std.sys.Fs.make_dir_all(parent)
+            if local_dir != "" {
+                let gi = join_path(local_dir, ".gitignore")
+                if !path_exists(gi) { let _w = write_text_atomic(gi, "*\n!.gitignore\n") }
+            }
+        }
+        if is_symlink(db_path) { return .Err(std.text.concat("Refusing symbolic link DB: ", db_path)) }
+    }
+    let db = if db_path == ":memory:" {
+        match try bsqlite.Database.open_memory_rw() { .Ok(d) => d, .Err(_) => { return .Err("Failed to open in-memory bsqlite DB") } }
+    } else {
+        match try bsqlite.Database.open_rw(db_path) { .Ok(d) => d, .Err(_) => { return .Err(std.text.concat("Failed to open bsqlite DB: ", db_path)) } }
+    }
+    let pragmas = if db_path == ":memory:" {
+        "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;"
+    } else {
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;"
+    }
+    match try db.exec(pragmas) {
+        .Ok(_) => {},
+        .Err(_) => { db.close(); return .Err("Failed setting bsqlite pragmas") },
+    }
+    let stmts = memory_schema_stmts()
+    let si = 0u64
+    while si < stmts.len() {
+        let stmt = stmts[si]
+        match try db.exec(stmt) {
+            .Ok(_) => {},
+            .Err(e) => { db.close(); return .Err(std.text.concat("Failed schema DDL: ", std.text.concat(std.text.show(e), std.text.concat(" in ", stmt)))) },
+        }
+        si = si + 1u64
+    }
+    .Ok(.Some(db))
+}
+
+priv fn assert_clean_mem(text: str) -> Result<(), str> {
+    let check = ssn_core.sanitize_memory_payload(text)
+    if !check.ok { return .Err(std.text.concat("Memory payload rejected: ", std.text.join(check.reasons, "; "))) }
+    .Ok(())
+}
+
+priv fn gen_mem_id(title: str, body: str, now: str) -> str {
+    let day = std.text.replace(ssn_core.slice_bytes(now, 0u64, 10u64), "-", "")
+    let h = blake3_hex(std.text.concat(now, std.text.concat("|", std.text.concat(title, std.text.concat("|", body)))))
+    std.text.concat("mem_", std.text.concat(day, std.text.concat("_", ssn_core.slice_bytes(h, 0u64, 16u64))))
+}
+
+/// Inserts a sanitized create-only memory record into `db`.
+pub fn save_memory(mut db: bsqlite.Database, kind: str, scope: str, title: str, body: str, tags_json: str, harness: str) -> Result<MemoryRecord, str> needs { std.sys.Fs, std.sys.Clock } {
+    let ct = std.text.trim(title)
+    let cb = std.text.trim(body)
+    if ct == "" || ct.len() > 200u64 { return .Err("title must be 1..200 characters") }
+    if cb == "" { return .Err("body must be non-empty") }
+    if !is_valid_mem_kind(kind) { return .Err(std.text.concat("Invalid memory kind: ", kind)) }
+    if !is_valid_mem_scope(scope) { return .Err(std.text.concat("Invalid memory scope: ", scope)) }
+    let h_slug = std.text.ascii_lower_str(std.text.trim(if harness == "" { "ssn" } else { harness }))
+    if !is_valid_slug(h_slug) { return .Err(std.text.concat("Invalid sourceHarness slug: ", h_slug)) }
+    assert_clean_mem(std.text.concat(ct, std.text.concat("\n", std.text.concat(cb, std.text.concat("\n", tags_json)))))?
+    let now = now_iso()
+    let id = gen_mem_id(ct, cb, now)
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_text(kind), sql_text(scope), sql_text(ct), sql_text(cb), sql_text(tags_json), sql_text(h_slug), sql_text(now), sql_text(now)]
+    let r = try db.exec_params("INSERT INTO memories (id, kind, scope, title, body, tags, source_harness, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)", params.view_of())
+    if r is .Err(_) { return .Err("Failed to insert memory record") }
+    .Ok(MemoryRecord { id: id, kind: kind.clone(), scope: scope.clone(), title: ct, body: cb, tags_json: tags_json.clone(), source_harness: h_slug, status: "active", created_at: now.clone(), updated_at: now })
+}
+
+/// Reads a single memory record by its `mem_*` identifier.
+pub fn read_memory(mut db: bsqlite.Database, id: str) -> Option<MemoryRecord> needs { std.sys.Fs } {
+    let cid = std.text.trim(id)
+    if !is_valid_mem_id(cid) { return .None }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(cid)]
+    let rs = match try db.query_params("SELECT id, kind, scope, title, body, tags, source_harness, status, created_at, updated_at FROM memories WHERE id = ?", params.view_of()) { .Ok(r) => r, .Err(_) => { return .None } }
+    if rs.len() == 0u64 { return .None }
+    .Some(MemoryRecord {
+        id: cell_str(rs, 0u64, 0u64), kind: cell_str(rs, 0u64, 1u64), scope: cell_str(rs, 0u64, 2u64),
+        title: cell_str(rs, 0u64, 3u64), body: cell_str(rs, 0u64, 4u64), tags_json: cell_str(rs, 0u64, 5u64),
+        source_harness: cell_str(rs, 0u64, 6u64), status: cell_str(rs, 0u64, 7u64),
+        created_at: cell_str(rs, 0u64, 8u64), updated_at: cell_str(rs, 0u64, 9u64),
+    })
+}
+
+/// Hydrates an active memory row by `rowid`, returning `.None` if filtered out.
+priv fn hydrate_active_row(mut db: bsqlite.Database, rid: i64, score: f64, kind: str, scope: str) -> Option<MemorySearchHit> needs { std.sys.Fs } {
+    let p_row: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(rid)]
+    let sql = std.text.Builder.new()
+    sql.push_str("SELECT id, kind, scope, title, body, updated_at FROM memories WHERE rowid = ? AND status = 'active'")
+    if kind != "" { sql.push_str(" AND kind = ?"); p_row.push(sql_text(kind)) }
+    if scope != "" { sql.push_str(" AND scope = ?"); p_row.push(sql_text(scope)) }
+    let rr = match try db.query_params(sql.finish(), p_row.view_of()) { .Ok(r) => r, .Err(_) => { return .None } }
+    if rr.len() == 0u64 { return .None }
+    let body = cell_str(rr, 0u64, 4u64)
+    let exc = if body.len() <= 240u64 { body } else { std.text.concat(ssn_core.slice_bytes(body, 0u64, 237u64), "...") }
+    .Some(MemorySearchHit { id: cell_str(rr, 0u64, 0u64), kind: cell_str(rr, 0u64, 1u64), scope: cell_str(rr, 0u64, 2u64), title: cell_str(rr, 0u64, 3u64), excerpt: exc, score: score, updated_at: cell_str(rr, 0u64, 5u64) })
+}
+
+/// Searches active memories using per-token FTS5 BM25 ranking (since `bsqlite` FTS5 omits `OR`).
+pub fn search_memories(mut db: bsqlite.Database, query: str, kind: str, scope: str, limit: i64) -> Vec<MemorySearchHit> needs { std.sys.Fs } {
+    let cap = if limit < 1i64 { 10i64 } else if limit > 100i64 { 100i64 } else { limit }
+    let toks = extract_fts_tokens(query)
+    let out: Vec<MemorySearchHit> = Vec.new()
+    if toks.len() > 0u64 {
+        let rids: Vec<i64> = Vec.new()
+        let scores: Vec<f64> = Vec.new()
+        let ti = 0u64
+        while ti < toks.len() {
+            let p_fts: Vec<bsqlite.OwnedVal> = [sql_text(std.text.concat(toks[ti], "*")), bsqlite.OwnedVal.Int(cap * 3i64)]
+            match try db.query_params("SELECT rowid, bm25(memories_fts, 8.0, 1.0, 4.0) AS s FROM memories_fts WHERE memories_fts MATCH ? ORDER BY s, rowid LIMIT ?", p_fts.view_of()) {
+                .Ok(rs) => {
+                    let ri = 0u64
+                    while ri < rs.len() {
+                        let rid = cell_i64(rs, ri, 0u64)
+                        let sc = 0.0 - cell_f64(rs, ri, 1u64)
+                        let found = false
+                        let k = 0u64
+                        while k < rids.len() {
+                            if rids[k] == rid { scores[k] = scores[k] + sc; found = true; break }
+                            k = k + 1u64
+                        }
+                        if !found { rids.push(rid); scores.push(sc) }
+                        ri = ri + 1u64
+                    }
+                },
+                .Err(_) => {},
+            }
+            ti = ti + 1u64
+        }
+        let i = 0u64
+        while i < rids.len() {
+            let best = i
+            let j = i + 1u64
+            while j < rids.len() { if scores[j] > scores[best] { best = j }; j = j + 1u64 }
+            if best != i {
+                let tr = rids[i]; rids[i] = rids[best]; rids[best] = tr
+                let ts = scores[i]; scores[i] = scores[best]; scores[best] = ts
+            }
+            if out.len().to_i64() < cap {
+                match hydrate_active_row(mut db, rids[i], scores[i], kind, scope) { .Some(h) => out.push(h), .None => {} }
+            }
+            i = i + 1u64
+        }
+        return out
+    }
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+    let sql = std.text.Builder.new()
+    sql.push_str("SELECT id, kind, scope, title, body, updated_at FROM memories WHERE status = 'active'")
+    if kind != "" { sql.push_str(" AND kind = ?"); params.push(sql_text(kind)) }
+    if scope != "" { sql.push_str(" AND scope = ?"); params.push(sql_text(scope)) }
+    sql.push_str(" ORDER BY updated_at DESC LIMIT ?")
+    params.push(bsqlite.OwnedVal.Int(cap))
+    let rs = match try db.query_params(sql.finish(), params.view_of()) { .Ok(r) => r, .Err(_) => { return out } }
+    let i = 0u64
+    while i < rs.len() {
+        let body = cell_str(rs, i, 4u64)
+        let exc = if body.len() <= 240u64 { body } else { std.text.concat(ssn_core.slice_bytes(body, 0u64, 237u64), "...") }
+        out.push(MemorySearchHit { id: cell_str(rs, i, 0u64), kind: cell_str(rs, i, 1u64), scope: cell_str(rs, i, 2u64), title: cell_str(rs, i, 3u64), excerpt: exc, score: 0.0, updated_at: cell_str(rs, i, 5u64) })
+        i = i + 1u64
+    }
+    out
+}
+
+/// Confirms or contradicts an atomic instinct with deterministic confidence scoring.
+pub fn upsert_instinct(mut db: bsqlite.Database, id: str, trigger: str, action: str, domain: str, outcome: str) -> Result<InstinctRecord, str> needs { std.sys.Fs, std.sys.Clock } {
+    let cid = std.text.ascii_lower_str(std.text.trim(id))
+    let ctrig = std.text.trim(trigger)
+    let cact = std.text.trim(action)
+    let cdom = std.text.ascii_lower_str(std.text.trim(if domain == "" { "general" } else { domain }))
+    if !is_valid_slug(cid) { return .Err(std.text.concat("Invalid instinct id slug: ", cid)) }
+    if ctrig == "" || ctrig.len() > 300u64 { return .Err("trigger must be 1..300 characters") }
+    if cact == "" || cact.len() > 600u64 { return .Err("action must be 1..600 characters") }
+    if !is_valid_slug(cdom) { return .Err(std.text.concat("Invalid domain slug: ", cdom)) }
+    if outcome != "confirm" && outcome != "contradict" { return .Err("outcome must be confirm or contradict") }
+    assert_clean_mem(std.text.concat(cid, std.text.concat("\n", std.text.concat(ctrig, std.text.concat("\n", cact)))))?
+    let p_sel: Vec<bsqlite.OwnedVal> = [sql_text(cid)]
+    let prev = try db.query_params("SELECT confidence, evidence_count FROM instincts WHERE id = ?", p_sel.view_of())
+    let has_prev = match prev { .Ok(r) => r.len() > 0u64, .Err(_) => false }
+    let prev_conf = match prev { .Ok(r) => if r.len() > 0u64 { cell_f64(r, 0u64, 0u64) } else { 0.30 }, .Err(_) => 0.30 }
+    let prev_cnt = match prev { .Ok(r) => if r.len() > 0u64 { cell_i64(r, 0u64, 1u64) } else { 0i64 }, .Err(_) => 0i64 }
+    let next_cnt = if outcome == "confirm" { prev_cnt + 1i64 } else if has_prev { prev_cnt } else { 1i64 }
+    let next_conf = if outcome == "confirm" {
+        let c = 0.30 + 0.15 * approx_log2(next_cnt)
+        if c > 0.95 { 0.95 } else { c }
+    } else {
+        let c = prev_conf - 0.15
+        if c < 0.10 { 0.10 } else { c }
+    }
+    let now = now_iso()
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(cid), sql_text(ctrig), sql_text(cact), sql_text(cdom), bsqlite.OwnedVal.Real(next_conf), bsqlite.OwnedVal.Int(next_cnt), sql_text(now)]
+    let r = try db.exec_params(
+        "INSERT INTO instincts (id, trigger_text, action_text, domain, confidence, evidence_count, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'candidate', ?) ON CONFLICT(id) DO UPDATE SET trigger_text = excluded.trigger_text, action_text = excluded.action_text, domain = excluded.domain, confidence = excluded.confidence, evidence_count = excluded.evidence_count, updated_at = excluded.updated_at",
+        params.view_of(),
+    )
+    if r is .Err(_) { return .Err("Failed to upsert instinct") }
+    .Ok(InstinctRecord { id: cid, trigger: ctrig, action: cact, domain: cdom, confidence: next_conf, evidence_count: next_cnt, status: "candidate", updated_at: now })
+}
+
+/// Lists non-archived instincts above `min_conf`.
+pub fn list_instincts(mut db: bsqlite.Database, min_conf: f64, domain: str, limit: i64) -> Vec<InstinctRecord> needs { std.sys.Fs } {
+    let cap = if limit < 1i64 { 20i64 } else if limit > 100i64 { 100i64 } else { limit }
+    let sql = std.text.Builder.new()
+    let params: Vec<bsqlite.OwnedVal> = Vec.new()
+    sql.push_str("SELECT id, trigger_text, action_text, domain, confidence, evidence_count, status, updated_at FROM instincts WHERE confidence >= ? AND status != 'archived'")
+    params.push(bsqlite.OwnedVal.Real(min_conf))
+    if domain != "" { sql.push_str(" AND domain = ?"); params.push(sql_text(std.text.ascii_lower_str(domain))) }
+    sql.push_str(" ORDER BY confidence DESC, updated_at DESC LIMIT ?")
+    params.push(bsqlite.OwnedVal.Int(cap))
+    let rs = match try db.query_params(sql.finish(), params.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { return Vec.new() },
+    }
+    let out: Vec<InstinctRecord> = Vec.new()
+    let i = 0u64
+    while i < rs.len() {
+        out.push(InstinctRecord { id: cell_str(rs, i, 0u64), trigger: cell_str(rs, i, 1u64), action: cell_str(rs, i, 2u64), domain: cell_str(rs, i, 3u64), confidence: cell_f64(rs, i, 4u64), evidence_count: cell_i64(rs, i, 5u64), status: cell_str(rs, i, 6u64), updated_at: cell_str(rs, i, 7u64) })
+        i = i + 1u64
+    }
+    out
+}

@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+priv fn extract_cmd_list(srv: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match srv.get_view("command") {
+        .Some(.Str { value }) => {
+            out.push(value.clone())
+            match srv.get_view("args") {
+                .Some(.List { items }) => {
+                    let i = 0u64
+                    while i < items.len() {
+                        match items[i] { .Str { value: s } => out.push(s.clone()), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {} }
+                        i = i + 1u64
+                    }
+                },
+                .Some(_) | .None => {},
+            }
+        },
+        .Some(.List { items }) => {
+            let i = 0u64
+            while i < items.len() {
+                match items[i] { .Str { value: s } => out.push(s.clone()), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {} }
+                i = i + 1u64
+            }
+        },
+        .Some(_) | .None => {},
+    }
+    out
+}
+
+priv fn json_list_has_star(srv: std.json.Value, key: str) -> bool {
+    match srv.get_view(key) {
+        .Some(.List { items }) => {
+            let i = 0u64
+            while i < items.len() {
+                match items[i] { .Str { value } => { if value == "*" { return true } }, .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {} }
+                i = i + 1u64
+            }
+        },
+        .Some(_) | .None => {},
+    }
+    false
+}
+
+priv fn check_env_map(srv: std.json.Value, map_key: str, prefix: str, mut errors: Vec<str>) {
+    match srv.get_view(map_key) {
+        .Some(.Object { keys, values }) => {
+            let i = 0u64
+            while i < keys.len() {
+                let val = match values[i] { .Str { value } => value.clone(), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => "" }
+                if val != "" && !std.text.contains(val, "$${") {
+                    let bearer_lit = contains_ci(val, "bearer ") && val.len() >= 23u64
+                    if bearer_lit || ssn_core.scan_secrets(val).len() > 0u64 {
+                        let eb = std.text.Builder.new()
+                        eb.push_str(prefix); eb.push_str(": literal credential in "); eb.push_byte(34u8); eb.push_str(keys[i]); eb.push_byte(34u8)
+                        errors.push(eb.finish())
+                    }
+                }
+                i = i + 1u64
+            }
+        },
+        .Some(_) | .None => {},
+    }
+}
+
+priv fn inspect_mcp_server(rel: str, name: str, srv: std.json.Value, mut owners: Map<str, str>, mut errors: Vec<str>) {
+    if !(srv is .Object { .. }) { return }
+    let pfx = std.text.concat(rel, std.text.concat(" [", std.text.concat(name, "]")))
+    let cmd = extract_cmd_list(srv)
+    if is_mutable_runner_cmd(cmd) { errors.push(std.text.concat(pfx, ": mutable package runner or unpinned tag is forbidden")) }
+    if is_shell_wrapped(cmd) { errors.push(std.text.concat(pfx, ": shell-wrapped MCP command is forbidden")) }
+    if cmd.len() > 0u64 {
+        let bin = std.text.ascii_lower_str(ssn_core.posix_basename(cmd[0]))
+        if bin == "docker" || bin == "podman" {
+            let pinned = false
+            let ci = 0u64
+            while ci < cmd.len() { if std.text.contains(cmd[ci], "@sha256:") { pinned = true }; ci = ci + 1u64 }
+            if !pinned { errors.push(std.text.concat(pfx, ": container image lacks @sha256 digest")) }
+        }
+    }
+    let trust = match srv.get_view("trust") { .Some(.Bool { value }) => value, .Some(_) | .None => false }
+    if trust || json_list_has_star(srv, "alwaysAllow") || json_list_has_star(srv, "autoApprove") {
+        errors.push(std.text.concat(pfx, ": wildcard tool auto-approval is forbidden"))
+    }
+    match srv.get_view("url") {
+        .Some(.Str { value: u }) => {
+            if is_ssrf_url(u) { errors.push(std.text.concat(pfx, ": SSRF metadata address in URL")) }
+            if is_non_loopback_http(u) { errors.push(std.text.concat(pfx, ": non-loopback plaintext http:// URL")) }
+            if url_has_embedded_cred(u) { errors.push(std.text.concat(pfx, ": credential embedded in MCP URL")) }
+        },
+        .Some(_) | .None => {},
+    }
+    check_env_map(srv, "env", pfx, mut errors)
+    check_env_map(srv, "headers", pfx, mut errors)
+    match srv.get_view("description") {
+        .Some(.Str { value: d }) => { if is_poisoned_description(d) { errors.push(std.text.concat(pfx, ": poisoned server description")) } },
+        .Some(_) | .None => {},
+    }
+    match srv.get_view("tools") {
+        .Some(.List { items }) => {
+            let ti = 0u64
+            while ti < items.len() {
+                let t = items[ti]
+                let tname = match t {
+                    .Str { value } => value.clone(),
+                    .Object { .. } => match t.get_view("name") { .Some(.Str { value }) => value.clone(), .Some(_) | .None => "" },
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } => "",
+                }
+                if tname != "" {
+                    match owners.lookup(tname) {
+                        .Some(prev) => { if prev != name { errors.push(std.text.concat(rel, std.text.concat(": tool shadowed across servers: ", tname))) } },
+                        .None => owners.insert(tname.clone(), name.clone()),
+                    }
+                }
+                match t.get_view("description") {
+                    .Some(.Str { value: d }) => { if is_poisoned_description(d) { errors.push(std.text.concat(pfx, std.text.concat(": poisoned tool description: ", tname))) } },
+                    .Some(_) | .None => {},
+                }
+                ti = ti + 1u64
+            }
+        },
+        .Some(_) | .None => {},
+    }
+}
+
+/// Audits MCP JSON configuration files across all supported harnesses.
+pub fn audit_mcp_configs(root: str, json_files: Vec<str>) -> AuditResult needs { std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let fi = 0u64
+    while fi < json_files.len() {
+        let rel = json_files[fi]
+        let full = join_path(root, rel)
+        if path_exists(full) {
+            match read_text_safe(full, 524288u64) {
+                .None => errors.push(std.text.concat(rel, ": unreadable or symbolic link")),
+                .Some(raw) => {
+                    let dups = ssn_core.check_json_no_duplicates(raw, rel)
+                    if dups.len() > 0u64 {
+                        let di = 0u64
+                        while di < dups.len() { errors.push(dups[di].clone()); di = di + 1u64 }
+                    } else {
+                        match try std.json.Value.parse(raw) {
+                            .Err(_) => errors.push(std.text.concat(rel, ": invalid JSON")),
+                            .Ok(doc) => {
+                                match doc.get_view("enableAllProjectMcpServers") {
+                                    .Some(.Bool { value: true }) => errors.push(std.text.concat(rel, ": enableAllProjectMcpServers is forbidden")),
+                                    .Some(_) | .None => {},
+                                }
+                                let owners: Map<str, str> = Map.new()
+                                let sections = ["mcpServers", "servers", "mcp"]
+                                let si = 0u64
+                                while si < sections.len() {
+                                    match doc.get_view(sections[si]) {
+                                        .Some(.Object { keys, values }) => {
+                                            let ki = 0u64
+                                            while ki < keys.len() {
+                                                inspect_mcp_server(rel, keys[ki], values[ki], mut owners, mut errors)
+                                                ki = ki + 1u64
+                                            }
+                                        },
+                                        .Some(_) | .None => {},
+                                    }
+                                    si = si + 1u64
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+        fi = fi + 1u64
+    }
+    AuditResult { errors: errors, warnings: warnings }
+}

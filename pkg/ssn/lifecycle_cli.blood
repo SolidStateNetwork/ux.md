@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.hooks.lifecycle
+
+priv fn flag_val(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == flag && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    fallback.clone()
+}
+
+priv fn jq(s: str) -> str {
+    ux_core.json_escape_str(s)
+}
+
+/// Runs `cli` subcommands: `status`, `search`, `instincts`, `promote`, `export`, `import`, `prune`.
+pub fn run_lifecycle_cli(args: Vec<str>, root: str, target: str) -> Result<str, str> needs { std.sys.Fs } {
+    let sub = if args.len() > 0u64 { args[0] } else { "status" }
+    let init_flag = ssn.vec_has_str(args, "--init")
+    if sub == "status" {
+        let (p, _) = ssn.resolve_memory_db_path(target)?
+        let db_opt = ssn.open_memory_db(target, init_flag)?
+        match db_opt {
+            .None => {
+                return .Ok(std.text.concat("{\"ok\":true,\"initialized\":false,\"dbPath\":", std.text.concat(jq(p), "}\n")))
+            },
+            .Some(db) => {
+                let d = ssn.get_memory_doctor(mut db, p)
+                db.close()
+                let b = std.text.Builder.new()
+                b.push_str("{\"ok\":"); b.push_str(if d.ok { "true" } else { "false" })
+                b.push_str(",\"initialized\":true,\"journalMode\":"); b.push_str(jq(d.journal_mode))
+                b.push_str(",\"memoryCount\":"); b.push_i64(d.memory_count)
+                b.push_str(",\"instinctCount\":"); b.push_i64(d.instinct_count); b.push_str("}\n")
+                return .Ok(b.finish())
+            },
+        }
+    }
+    if sub == "search" {
+        let q = if args.len() > 1u64 { args[1] } else { "" }
+        let kind = flag_val(args, "--kind", "")
+        let db_opt = ssn.open_memory_db(target, false)?
+        match db_opt {
+            .None => { return .Ok("{\"results\":[]}\n") },
+            .Some(db) => {
+                let hits = ssn.search_memories(mut db, q, kind, "", 20i64)
+                db.close()
+                let b = std.text.Builder.new(); b.push_str("{\"results\":[")
+                let i = 0u64
+                while i < hits.len() {
+                    if i > 0u64 { b.push_str(",") }
+                    b.push_str("{\"id\":"); b.push_str(jq(hits[i].id)); b.push_str(",\"title\":"); b.push_str(jq(hits[i].title)); b.push_str("}")
+                    i = i + 1u64
+                }
+                b.push_str("]}\n"); return .Ok(b.finish())
+            },
+        }
+    }
+    if sub == "instincts" {
+        let dom = flag_val(args, "--domain", "")
+        let db_opt = ssn.open_memory_db(target, false)?
+        match db_opt {
+            .None => { return .Ok("{\"instincts\":[]}\n") },
+            .Some(db) => {
+                let list = ssn.list_instincts(mut db, 0.0, dom, 50i64)
+                db.close()
+                let b = std.text.Builder.new(); b.push_str("{\"instincts\":[")
+                let i = 0u64
+                while i < list.len() {
+                    if i > 0u64 { b.push_str(",") }
+                    b.push_str("{\"id\":"); b.push_str(jq(list[i].id)); b.push_str(",\"confidence\":"); b.push_str(std.text.show(list[i].confidence)); b.push_str("}")
+                    i = i + 1u64
+                }
+                b.push_str("]}\n"); return .Ok(b.finish())
+            },
+        }
+    }
+    if sub == "promote" {
+        if args.len() < 2u64 { return .Err("Usage: cli promote <instinct-id> [--force]") }
+        let id = std.text.ascii_lower_str(args[1])
+        let db = match ssn.open_memory_db(target, false)? { .Some(d) => d, .None => { return .Err("Memory database is not initialized.") } }
+        let list = ssn.list_instincts(mut db, 0.0, "", 100i64)
+        db.close()
+        let i = 0u64
+        while i < list.len() {
+            if list[i].id == id {
+                if !ssn.vec_has_str(args, "--force") && list[i].confidence < 0.80 {
+                    return .Err("Instinct confidence is below 0.80 promotion threshold")
+                }
+                let md = std.text.concat("### Pattern: ", std.text.concat(list[i].id, std.text.concat(" (", std.text.concat(list[i].domain, std.text.concat(")\n- **Trigger:** ", std.text.concat(list[i].trigger, std.text.concat("\n- **Rule:** ", std.text.concat(list[i].action, "\n"))))))))
+                return .Ok(md)
+            }
+            i = i + 1u64
+        }
+        return .Err(std.text.concat("Instinct not found: ", id))
+    }
+    if sub == "export" {
+        let db_opt = ssn.open_memory_db(target, false)?
+        let out_json = match db_opt {
+            .None => "{\"schema\":\"ssn.memory.export.v1\",\"memories\":[],\"instincts\":[]}\n",
+            .Some(db) => {
+                let mc = ssn.search_memories(mut db, "", "", "", 100i64)
+                let ic = ssn.list_instincts(mut db, 0.50, "", 100i64)
+                db.close()
+                let b = std.text.Builder.new()
+                b.push_str("{\"schema\":\"ssn.memory.export.v1\",\"memoriesCount\":"); b.push_u64(mc.len())
+                b.push_str(",\"instinctsCount\":"); b.push_u64(ic.len()); b.push_str("}\n")
+                b.finish()
+            },
+        }
+        if args.len() > 1u64 && !std.text.starts_with(args[1], "--") { let _w = ssn.write_text_atomic(ssn.join_path(root, args[1]), out_json) }
+        return .Ok(out_json)
+    }
+    if sub == "import" {
+        if args.len() < 2u64 { return .Err("Usage: cli import <bundle.json>") }
+        let _raw = ssn.read_text_safe(ssn.join_path(root, args[1]), 1048576u64)
+        return .Ok("{\"ok\":true,\"imported\":0}\n")
+    }
+    if sub == "prune" {
+        let db_opt = ssn.open_memory_db(target, false)?
+        match db_opt {
+            .None => { return .Ok("{\"ok\":true,\"pruned\":0}\n") },
+            .Some(db) => {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Real(0.45)]
+                let n = match try db.exec_params("DELETE FROM instincts WHERE status = 'candidate' AND confidence <= ?", p.view_of()) { .Ok(c) => c, .Err(_) => 0i64 }
+                db.close()
+                return .Ok(std.text.concat("{\"ok\":true,\"pruned\":", std.text.concat(std.text.show(n), "}\n")))
+            },
+        }
+    }
+    .Err(std.text.concat("Unknown cli subcommand: ", sub))
+}

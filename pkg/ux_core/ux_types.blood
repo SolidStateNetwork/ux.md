@@ -1,0 +1,106 @@
+namespace ux_core
+
+// Typed UX.md v1.0 configuration structs and defaults.
+
+@derive(Copy)
+pub struct Breakpoints {
+    pub mobile_max: u64,
+    pub tablet_max: u64,
+    pub desktop_min: u64,
+}
+
+pub struct CollapseRule {
+    pub panel: str,
+    pub below_px: u64,
+}
+
+pub struct ShellBudget {
+    pub desktop_viewport: u64,
+    pub left_nav_px: u64,
+    pub right_panel_px: u64,
+    pub outer_padding_px: u64,
+    pub content_min_px: u64,
+    pub collapse_priority: Vec<CollapseRule>,
+}
+
+@derive(Copy)
+pub struct ZIndexScale {
+    pub base: u64,
+    pub sticky: u64,
+    pub navigation: u64,
+    pub drawer: u64,
+    pub modal: u64,
+    pub popover: u64,
+    pub toast: u64,
+    pub tooltip: u64,
+}
+
+@derive(Copy)
+pub struct Thresholds {
+    pub modal_max_fields: u64,
+    pub no_spinner_below_ms: u64,
+    pub skeleton_min_ms: u64,
+    pub toast_auto_dismiss_ms: u64,
+    pub min_touch_target_px: u64,
+}
+
+pub struct UxConfig {
+    pub spec_version: str,
+    pub project: str,
+    pub platform_profile: str,
+    pub archetype: str,
+    pub token_source: str,
+    pub scroll_owner: str,
+    pub breakpoints: Breakpoints,
+    pub shell_budget: ShellBudget,
+    pub z_index_scale: ZIndexScale,
+    pub thresholds: Thresholds,
+    pub layout_primitives: Vec<str>,
+}
+
+pub struct FrontmatterResult {
+    pub has_frontmatter: bool,
+    pub raw_yaml: str,
+    pub body: str,
+    pub missing_keys: Vec<str>,
+    pub missing_z_keys: Vec<str>,
+    pub yaml_error: Option<str>,
+    pub config: UxConfig,
+}
+
+pub fn default_ux_config() -> UxConfig {
+    let prims: Vec<str> = Vec.new()
+    prims.push("AppShell")
+    prims.push("PageHeader")
+    prims.push("PageSection")
+    prims.push("DataStateBoundary")
+    UxConfig {
+        spec_version: "1.0",
+        project: "Untitled Project",
+        platform_profile: "web-app",
+        archetype: "b2b-saas-workspace",
+        token_source: "standalone",
+        scroll_owner: "inner-canvas",
+        breakpoints: Breakpoints { mobile_max: 767, tablet_max: 1023, desktop_min: 1280 },
+        shell_budget: ShellBudget {
+            desktop_viewport: 1280,
+            left_nav_px: 240,
+            right_panel_px: 0,
+            outer_padding_px: 48,
+            content_min_px: 720,
+            collapse_priority: Vec.new(),
+        },
+        z_index_scale: ZIndexScale {
+            base: 0, sticky: 10, navigation: 20, drawer: 30,
+            modal: 40, popover: 50, toast: 60, tooltip: 70,
+        },
+        thresholds: Thresholds {
+            modal_max_fields: 4,
+            no_spinner_below_ms: 150,
+            skeleton_min_ms: 150,
+            toast_auto_dismiss_ms: 4000,
+            min_touch_target_px: 44,
+        },
+        layout_primitives: prims,
+    }
+}

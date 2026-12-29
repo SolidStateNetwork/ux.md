@@ -1,0 +1,50 @@
+# UX.md
+
+> UX.md is a format specification, Native Blood v0.0.26 CLI toolkit, Model Context Protocol (MCP) server, GitHub Composite Action, and AI agent skill for structural UI/UX architecture. While AGENTS.md defines engineering governance and DESIGN.md defines visual tokens (the skin), UX.md defines the application skeleton: app shells, viewport budget math, scroll and z-index ownership, page archetypes, route reachability graphs, URL state persistence, 4-state view contracts, and pure Blood layout primitives.
+
+## Quick Commands
+
+- Install the agent skill (Claude Code, Cursor, Antigravity, OpenCode, Codex, Copilot) by copying `skills/ux-md-generator/` into `.agents/skills/ux-md-generator/`:
+  `cp -r skills/ux-md-generator .agents/skills/ux-md-generator`
+- Scaffold a new `UX.md` via CLI archetype or product preset (`linear`, `chatgpt-canvas`, `claude-artifacts`, `stripe-dashboard`, `datadog`, `shopify-storefront`, `supabase-studio`, `vercel-console`):
+  `blood run ux.cli.main -- init --preset linear --project "Acme Workspace"`
+- Scan an existing Blood repository (UI stack, `DESIGN.md` tokens, `.blood` routes):
+  `blood run ux.cli.main -- extract . --output ux-scan.json`
+- Validate `UX.md` against 16 structural and code-contract linter rules (route parity, layout primitives, dead handlers, rogue z-indexes):
+  `blood run --read-only-store ux.cli.main -- validate UX.md --strict --check-code`
+- Generate pure `caps: []` Blood layout primitives (`ux_tokens.blood`, `app_shell.blood`, `page_header.blood`, `page_section.blood`, `data_state_boundary.blood`) from `UX.md`:
+  `blood run ux.cli.main -- scaffold UX.md --out-dir src/ux`
+- Render an offline interactive HTML wireframe and breakpoint simulator (`1280px` / `768px` / `375px`):
+  `blood run ux.cli.main -- preview UX.md --output ux-preview.html`
+- Diff two `UX.md` files for route, budget, or threshold regressions:
+  `blood run --read-only-store ux.cli.main -- diff UX.old.md UX.md --json`
+- Start the stdio MCP server (6 tools, 2 resources):
+  `blood run --read-only-store ux.mcp.main`
+- Build the offline static interactive showcase (`./dist`):
+  `blood run --read-only-store ux.showcase.main`
+
+## Recommended AGENTS.md / CLAUDE.md Integration Snippet
+
+Add this block to a project's `AGENTS.md` or `CLAUDE.md` so AI coding agents enforce structural UI consistency across sessions:
+
+```markdown
+## UI & UX Architecture Contract
+- Visual tokens (colors, typography, radii, shadows, spacing): see `DESIGN.md`.
+- Structural skeleton (app shell geometry, page archetypes, route reachability graph, modal vs. drawer thresholds, 4-state view contracts, and `AppShell` / `PageHeader` / `PageSection` / `DataStateBoundary` Blood primitives): see `UX.md`.
+- Before adding or modifying UI routes, update `UX.md` and run `blood run --read-only-store ux.cli.main -- validate UX.md --strict --check-code`.
+```
+
+## Core Specification & Documentation
+
+- [Formal v1.0 Specification](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/docs/spec.md): YAML frontmatter schema, 12 canonical sections (`0` through `11`), and 16 automated linter rule definitions.
+- [YAML Frontmatter JSON Schema (Draft 2020-12)](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/schema/ux-md.schema.json): Machine-verifiable JSON Schema (`https://solidstatenetwork.github.io/ux.md/schema.json`) for IDE validation and autocompletion.
+- [Architectural Philosophy](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/PHILOSOPHY.md): Why visual tokens (`DESIGN.md`) alone fail to prevent multi-session layout drift.
+- [Agent Skill Instructions (`ux-md-generator`)](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/skills/ux-md-generator/SKILL.md): 4 operating modes (`Synthesize`, `Extract from reference`, `Audit existing code`, `Evolve`) and 3-phase pipeline.
+
+## Reference Blueprints (5 Core Archetypes)
+
+- [B2B SaaS Workspace](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/examples/b2b-saas-workspace/UX.md): Keyboard-first workspace with `240px` rail, `?inspect=` slide-over drawer (`540px`), and `Cmd+K` command palette.
+- [AI Chat & Artifact Canvas](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/examples/ai-chat-canvas/UX.md): Split-pane conversational thread with synchronized code/preview stage (`?artifact=`) and streaming scroll-lock rules.
+- [Analytics & Observability Dashboard](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/examples/analytics-dashboard/UX.md): URL-persisted time/environment filter bar (`?from=&to=&env=`), `CLS = 0` chart reservations, and `600px` JSON event drawer.
+- [E-Commerce Storefront](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/examples/ecommerce-storefront/UX.md): Faceted catalog, `4:5` aspect-reserved media, slide-over cart drawer (`?cart=open`), and guest-first checkout funnel.
+- [Developer Tool & Cloud Console](https://raw.githubusercontent.com/SolidStateNetwork/ux.md/main/examples/developer-tool/UX.md): Split SQL workbench, streaming build-log drawer (`?log=`), inline `2000ms` copy feedback, and tier-2 slug confirmation modals.

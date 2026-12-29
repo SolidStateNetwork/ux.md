@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Error returned when normalizing an unsupported role name.
+pub struct RoleError {
+    pub message: str,
+}
+
+/// Canonical ordered list of supported SSN roles.
+pub const SUPPORTED_ROLES: [str; 4] = ["developer", "architect", "founder", "pentest"]
+
+/// Maps a role name or alias to its canonical role id, or `.None`.
+priv fn map_role_alias(token: str) -> Option<str> {
+    if token == "dev" || token == "developer" { .Some("developer") }
+    else if token == "arch" || token == "architect" { .Some("architect") }
+    else if token == "founder" || token == "product" { .Some("founder") }
+    else if token == "pentest" || token == "secops" || token == "appsec" { .Some("pentest") }
+    else { .None }
+}
+
+/// Checks whether a role string is present in a Vec<str>.
+priv fn role_in(list: Vec<str>, target: str) -> bool {
+    let i = 0u64
+    while i < list.len() { if list[i] == target { return true }; i = i + 1 }
+    false
+}
+
+/// Normalizes a comma-separated role string into canonical ordered roles.
+pub fn normalize_roles(csv: str) -> Vec<str> fails { RoleError } {
+    let parts = std.text.split(csv, ",")
+    let tokens = Vec.new()
+    let i = 0u64
+    while i < parts.len() {
+        let t = std.text.ascii_lower_str(std.text.trim(parts[i]))
+        if t != "" { tokens.push(t) }
+        i = i + 1
+    }
+    if tokens.len() == 0 {
+        let def = Vec.new()
+        def.push("developer")
+        return def
+    }
+    let j = 0u64
+    while j < tokens.len() {
+        if tokens[j] == "all" || tokens[j] == "*" {
+            let all_roles = Vec.new()
+            let k = 0u64
+            while k < 4 { all_roles.push(SUPPORTED_ROLES[k].clone()); k = k + 1 }
+            return all_roles
+        }
+        j = j + 1
+    }
+    let picked = Vec.new()
+    let ti = 0u64
+    while ti < tokens.len() {
+        match map_role_alias(tokens[ti]) {
+            .Some(mapped) => { if !role_in(picked, mapped) { picked.push(mapped) } }
+            .None => {
+                fail RoleError {
+                    message: std.text.concat("Unsupported role \"", std.text.concat(tokens[ti], "\". Expected one of: developer, architect, founder, pentest")),
+                }
+            }
+        }
+        ti = ti + 1
+    }
+    let ordered = Vec.new()
+    let si = 0u64
+    while si < 4 {
+        let r = SUPPORTED_ROLES[si]
+        if role_in(picked, r) { ordered.push(r) }
+        si = si + 1
+    }
+    ordered
+}
+
+/// Returns the required `##` section headings for a canonical role contract document.
+pub fn required_headings_for_role(role: str) -> Vec<str> {
+    let out = Vec.new()
+    if role == "architect" {
+        out.push("1. Bounded Contexts & Ownership")
+        out.push("2. Canonical Domain Terms & Avoided Synonyms")
+        out.push("3. Layer & Entrypoint Seam Rules")
+        out.push("4. Rejected-Scope & Non-Goals Ledger")
+    } else if role == "founder" {
+        out.push("1. Problem & Non-Consumption Baseline")
+        out.push("2. Beachhead Segment & Switching Triggers")
+        out.push("3. Evidence-Linked Alternatives & Defensible Gap")
+        out.push("4. Pricing & Unit-Economics Bounds")
+        out.push("5. Distribution & Copycat Moat")
+        out.push("6. Explicit v1 Do-Not-Build Scope Cuts")
+        out.push("7. Pre-Build Falsification Experiment & Numeric Kill Threshold")
+    } else if role == "pentest" {
+        out.push("1. Authorization & Engagement Window")
+        out.push("2. In-Scope Targets & Allowed Methods")
+        out.push("3. Out-of-Scope & Forbidden Boundaries")
+        out.push("4. Differential Evidence & Verification Rules")
+    }
+    out
+}
+
+/// Validates an ISO-8601 UTC timestamp prefix (`YYYY-MM-DDTHH:MM:SS` ending with `Z`).
+priv fn is_iso8601_utc(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.len() < 20 { return false }
+    let ok_date = is_digit(std.text.byte(s, 0)) && is_digit(std.text.byte(s, 1))
+        && is_digit(std.text.byte(s, 2)) && is_digit(std.text.byte(s, 3))
+        && std.text.byte(s, 4) == 45u8
+        && is_digit(std.text.byte(s, 5)) && is_digit(std.text.byte(s, 6))
+        && std.text.byte(s, 7) == 45u8
+        && is_digit(std.text.byte(s, 8)) && is_digit(std.text.byte(s, 9))
+        && std.text.byte(s, 10) == 84u8
+        && is_digit(std.text.byte(s, 11)) && is_digit(std.text.byte(s, 12))
+        && std.text.byte(s, 13) == 58u8
+        && is_digit(std.text.byte(s, 14)) && is_digit(std.text.byte(s, 15))
+        && std.text.byte(s, 16) == 58u8
+        && is_digit(std.text.byte(s, 17)) && is_digit(std.text.byte(s, 18))
+    ok_date && std.text.ends_with(s, "Z")
+}
+
+/// Validates a role contract Markdown document (strict frontmatter, headings, and pentest RoE fields).
+pub fn validate_role_contract_doc(role: str, raw: str, rel_path: str) -> Vec<str> {
+    let errors = Vec.new()
+    let parsed = parse_frontmatter_strict(raw)
+    if !parsed.ok {
+        let i = 0u64
+        while i < parsed.errors.len() {
+            errors.push(std.text.concat(rel_path, std.text.concat(": ", parsed.errors[i])))
+            i = i + 1
+        }
+        return errors
+    }
+    if role == "pentest" {
+        let eng = match fm_get(parsed, "engagement_id") { .Some(v) => std.text.trim(v), .None => "" }
+        if eng == "" { errors.push(std.text.concat(rel_path, ": missing non-empty engagement_id")) }
+        let ts_keys = ["not_before_utc", "not_after_utc"]
+        let ti = 0u64
+        while ti < 2 {
+            let tk = ts_keys[ti]
+            let tv = match fm_get(parsed, tk) { .Some(v) => v, .None => "" }
+            if !is_iso8601_utc(tv) {
+                errors.push(std.text.concat(rel_path, std.text.concat(": invalid ISO-8601 UTC timestamp in ", tk)))
+            }
+            ti = ti + 1
+        }
+        let arr_keys = ["allowed_hosts", "allowed_cidrs", "allowed_ports", "allowed_methods"]
+        let ai = 0u64
+        while ai < 4 {
+            let ak = arr_keys[ai]
+            if !fm_is_array(parsed, ak) {
+                errors.push(std.text.concat(rel_path, std.text.concat(": ", std.text.concat(ak, " must be a YAML array"))))
+            }
+            ai = ai + 1
+        }
+        let rps_ok = match fm_get(parsed, "max_rps") {
+            .None => false,
+            .Some(rv) => {
+                let parsed_rps: Option<u64> = try std.text.parse_u64(std.text.trim(rv))
+                match parsed_rps { .Some(n) => n > 0, .None => false }
+            },
+        }
+        if !rps_ok { errors.push(std.text.concat(rel_path, ": max_rps must be a positive number")) }
+    }
+    let headings = Vec.new()
+    let blines = split_lines_lf(parsed.body)
+    let bi = 0u64
+    while bi < blines.len() {
+        let ln = blines[bi]
+        if std.text.starts_with(ln, "## ") {
+            headings.push(std.text.trim(slice_bytes(ln, 3, ln.len())))
+        }
+        bi = bi + 1
+    }
+    let reqs = required_headings_for_role(role)
+    let ri = 0u64
+    while ri < reqs.len() {
+        let req = reqs[ri]
+        if !role_in(headings, req) {
+            errors.push(std.text.concat(rel_path, std.text.concat(": missing required section \"## ", std.text.concat(req, "\""))))
+        }
+        ri = ri + 1
+    }
+    errors
+}

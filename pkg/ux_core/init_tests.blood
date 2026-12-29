@@ -1,0 +1,5 @@
+namespace ux_core
+
+test "ux_core version" {
+    assert version() == "1.0.0"
+}

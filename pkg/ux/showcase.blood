@@ -1,0 +1,94 @@
+namespace ux.showcase
+
+// Showcase builder validating all 5 reference blueprints and generating dist/.
+
+priv fn preset_for_archetype(id: str) -> str {
+    if id == "b2b-saas-workspace" { "linear" }
+    else if id == "ai-chat-canvas" { "chatgpt-canvas" }
+    else if id == "analytics-dashboard" { "stripe-dashboard" }
+    else if id == "ecommerce-storefront" { "shopify-storefront" }
+    else { "supabase-studio" }
+}
+
+priv fn summary_for_archetype(id: str) -> str {
+    if id == "b2b-saas-workspace" { "High-density issue workspace with left rail, filterable table, and inspector drawer." }
+    else if id == "ai-chat-canvas" { "Streaming conversational canvas paired with a collapsible artifact preview pane." }
+    else if id == "analytics-dashboard" { "KPI telemetry dashboard with persistent URL query filters and time-series charts." }
+    else if id == "ecommerce-storefront" { "Direct-to-consumer storefront with responsive grid, product detail, and slide-over cart." }
+    else { "Developer workbench with resource tree, tabular editor, and command palette." }
+}
+
+priv fn copy_static_asset(src: str, dest: str) needs { std.sys.Fs } {
+    match ux.read_text_opt(src) {
+        .Some(content) => { let _ = ux.write_text_file(dest, content) },
+        .None => {},
+    }
+}
+
+/// Validates all 5 blueprints strictly and writes `dist/` showcase artifacts.
+pub fn build_showcase(root_dir: str, dist_dir: str) -> (bool, str) needs { std.sys.Fs } {
+    let archs: Vec<str> = ux_core.valid_archetypes()
+    let entries: Vec<ux.ShowcaseEntry> = Vec.new()
+    let ex_out: str = ux.join_path(dist_dir, "examples")
+    let i: u64 = 0
+    while i < archs.len() {
+        let id: str = ux_core.str_at(archs, i)
+        let src_path: str = ux.join_path(root_dir, ux.join_path("examples", ux.join_path(id, "UX.md")))
+        let raw: str = match ux.read_text_opt(src_path) {
+            .Some(s) => s,
+            .None => { return (false, "Missing blueprint: ${src_path}") },
+        }
+        let doc: ux_core.DocValidation = ux_core.validate_document(raw, false)
+        let errs: u64 = ux_core.count_errors(doc)
+        let warns: u64 = ux_core.count_warnings(doc)
+        if errs > 0 || warns > 0 {
+            return (false, "Blueprint failed strict lint: ${src_path}")
+        }
+        let model: ux_core.PreviewModel = ux_core.build_preview_model(raw, false)
+        let preview_html: str = ux_core.render_preview_html(model)
+        let prev_dest: str = ux.join_path(ex_out, "${id}.html")
+        let raw_dest: str = ux.join_path(ex_out, "${id}-UX.md")
+        match ux.write_text_file(prev_dest, preview_html) { .Some(err) => { return (false, err) }, .None => {} }
+        match ux.write_text_file(raw_dest, raw) { .Some(err) => { return (false, err) }, .None => {} }
+        let preset: str = preset_for_archetype(id)
+        entries.push(ux.ShowcaseEntry {
+            id: id.clone(),
+            label: doc.config.project.clone(),
+            preset: preset.clone(),
+            project: doc.config.project.clone(),
+            summary: summary_for_archetype(id),
+            routes_count: doc.documented_routes.len(),
+            left_nav_px: doc.config.shell_budget.left_nav_px,
+            right_panel_px: doc.config.shell_budget.right_panel_px,
+            content_min_px: doc.config.shell_budget.content_min_px,
+            modal_max_fields: doc.config.thresholds.modal_max_fields,
+            errors: errs,
+            warnings: warns,
+            cli_cmd: "blood run ux.cli.main -- init --preset ${preset} --project \"Acme Workspace\"",
+            preview_href: "./examples/${id}.html",
+            raw_href: "./examples/${id}-UX.md",
+        })
+        i = i + 1
+    }
+    copy_static_asset(ux.join_path(root_dir, "llms.txt"), ux.join_path(dist_dir, "llms.txt"))
+    copy_static_asset(ux.join_path(root_dir, "docs/spec.md"), ux.join_path(dist_dir, "spec.md"))
+    copy_static_asset(ux.join_path(root_dir, "schema/ux-md.schema.json"), ux.join_path(dist_dir, "schema.json"))
+    let index_html: str = ux.render_showcase_html(entries)
+    let count_s: str = ux_core.u64_to_str(entries.len())
+    match ux.write_text_file(ux.join_path(dist_dir, "index.html"), index_html) {
+        .Some(err) => (false, err),
+        .None => (true, "PASS: Built UX.md showcase (${count_s} blueprints) into ${dist_dir}"),
+    }
+}
+
+/// Standalone showcase builder entrypoint (`ux.showcase.main`).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let out_dir: str = match ux.flag_value(args, "--out-dir") { .Some(d) => d, .None => "dist" }
+        let (ok, msg) = build_showcase(".", out_dir)
+        if !ok { ux.println_err("ERROR: ${msg}"); return 1 }
+        ux.println_out(msg)
+        0
+    }
+}

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Parsed layer boundary rule from `.ai/02-blackbox-rules.md`.
+pub struct LayerRule { pub layer: str, pub globs: Vec<str>, pub allowed: Vec<str>, pub entrypoint: str }
+
+/// Matches a relative POSIX path against a glob supporting `*`, `**`, and `?`.
+pub fn glob_match(pattern: str, rel_path: str) -> bool {
+    let pn = pattern.len(); let tn = rel_path.len()
+    let prev: Vec<bool> = Vec.new()
+    let j = 0u64
+    while j <= tn { prev.push(false); j = j + 1 }
+    prev[0] = true
+    let i = 0u64
+    while i < pn {
+        let cur: Vec<bool> = Vec.new()
+        j = 0; while j <= tn { cur.push(false); j = j + 1 }
+        let ch_p = std.text.byte(pattern, i)
+        if ch_p == 42u8 && i + 1 < pn && std.text.byte(pattern, i + 1) == 42u8 {
+            let skip_slash = i + 2 < pn && std.text.byte(pattern, i + 2) == 47u8
+            cur[0] = prev[0]
+            j = 1
+            while j <= tn {
+                cur[j] = prev[j] || cur[j - 1]
+                j = j + 1
+            }
+            if skip_slash {
+                i = i + 3
+            } else {
+                i = i + 2
+            }
+        } else if ch_p == 42u8 {
+            cur[0] = prev[0]
+            j = 1
+            while j <= tn {
+                let c = std.text.byte(rel_path, j - 1)
+                cur[j] = prev[j] || (cur[j - 1] && c != 47u8)
+                j = j + 1
+            }
+            i = i + 1
+        } else {
+            j = 1
+            while j <= tn {
+                let c = std.text.byte(rel_path, j - 1)
+                let eq = ch_p == c || (ch_p == 63u8 && c != 47u8)
+                if eq && prev[j - 1] { cur[j] = true }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        prev = cur
+    }
+    prev[tn]
+}
+
+priv fn split_bt_csv(s: str) -> Vec<str> {
+    let out = Vec.new(); let parts = std.text.split(s, ","); let i = 0u64
+    while i < parts.len() {
+        let v = std.text.trim(parts[i])
+        if std.text.starts_with(v, "`") && std.text.ends_with(v, "`") && v.len() >= 2 { v = slice_bytes(v, 1, v.len() - 1) }
+        if v != "" { out.push(v) }; i = i + 1
+    }
+    out
+}
+
+/// Parses `Layer & Entrypoint Rules` table from `.ai/02-blackbox-rules.md`.
+pub fn parse_layer_rules(blackbox_md: str) -> Vec<LayerRule> {
+    let rules = Vec.new(); let lines = split_lines_lf(blackbox_md); let active = false; let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if std.text.starts_with(t, "##") && std.text.contains(t, "Layer") && std.text.contains(t, "Rules") { active = true; i = i + 1; continue }
+        if active && std.text.starts_with(t, "#") { break }
+        if active && std.text.starts_with(t, "|") && t.len() > 2 {
+            let cells = std.text.split(slice_bytes(t, 1, t.len() - 1), "|")
+            if cells.len() >= 3 {
+                let c0 = std.text.trim(cells[0])
+                if std.text.ascii_lower_str(c0) != "layer" && !std.text.starts_with(c0, "--") && !std.text.starts_with(c0, ":--") {
+                    let c2 = std.text.trim(cells[2])
+                    let allowed = if std.text.ascii_lower_str(c2) == "none" { Vec.new() } else { split_bt_csv(c2) }
+                    let ep = if cells.len() >= 4 {
+                        let raw_ep = std.text.trim(cells[3])
+                        if std.text.starts_with(raw_ep, "`") && std.text.ends_with(raw_ep, "`") && raw_ep.len() >= 2 { slice_bytes(raw_ep, 1, raw_ep.len() - 1) } else { raw_ep }
+                    } else { "" }
+                    rules.push(LayerRule { layer: c0, globs: split_bt_csv(cells[1]), allowed: allowed, entrypoint: ep })
+                }
+            }
+        }
+        i = i + 1
+    }
+    rules
+}
+
+/// Finds the index of the first layer rule matching `rel`.
+pub fn find_layer_for(rules: Vec<LayerRule>, rel: str) -> Option<u64> {
+    let i = 0u64
+    while i < rules.len() {
+        let g = 0u64
+        while g < rules[i].globs.len() { if glob_match(rules[i].globs[g], rel) { return .Some(i) }; g = g + 1 }
+        i = i + 1
+    }
+    .None
+}

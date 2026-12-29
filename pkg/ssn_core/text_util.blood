@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Slices a UTF-8 string between byte offsets [from, to) clamped to valid bounds.
+pub fn slice_bytes(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let a = if from > n { n } else { from }
+    let b = if to > n { n } else if to < a { a } else { to }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        out.push_byte(std.text.byte(s, i))
+        i = i + 1
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res,
+        .Err(_) => "",
+    }
+}
+
+/// Checks if byte is ASCII whitespace.
+pub fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 11u8 || b == 12u8
+}
+
+/// Checks if byte is an ASCII decimal digit.
+pub fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Checks if byte is an ASCII letter.
+pub fn is_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+/// Checks if byte is ASCII alphanumeric.
+pub fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+/// Checks if byte is a regex word character ([A-Za-z0-9_]).
+pub fn is_word(b: u8) -> bool { is_alnum(b) || b == 95u8 }
+
+/// Checks if byte is an ASCII lowercase hex digit ([0-9a-f]).
+pub fn is_hex_lower(b: u8) -> bool { is_digit(b) || (b >= 97u8 && b <= 102u8) }
+
+/// Checks if byte is an ASCII hex digit ([0-9a-fA-F]).
+pub fn is_hex(b: u8) -> bool { is_hex_lower(b) || (b >= 65u8 && b <= 70u8) }
+
+/// Converts a single ASCII hex digit byte to 0..15, or 255 if invalid.
+pub fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else { 255u8 }
+}
+
+/// Checks if byte is in [A-Za-z0-9_-].
+pub fn is_token_dash(b: u8) -> bool { is_word(b) || b == 45u8 }
+
+/// Checks if byte is in [A-Za-z0-9._-].
+pub fn is_path_user_char(b: u8) -> bool { is_token_dash(b) || b == 46u8 }
+
+/// Checks whether ASCII substring matches at byte offset `at`.
+pub fn matches_at(s: str, at: u64, needle: str) -> bool { std.text.matches_at(s, at, needle) }
+
+/// Checks whether ASCII substring matches case-insensitively at byte offset `at`.
+pub fn matches_at_ci(s: str, at: u64, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    if at + nlen > s.len() { return false }
+    let i = 0u64
+    while i < nlen {
+        if std.text.ascii_lower(std.text.byte(s, at + i)) != std.text.byte(needle_lower, i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Returns the first occurrence of `needle` at or after `from`, or `.None`.
+pub fn find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    match (try std.text.find_from(s, needle, from)) {
+        .Ok(idx) => .Some(idx),
+        .Err(_) => .None,
+    }
+}
+
+/// Splits text into lines stripping trailing '\r'.
+pub fn split_lines_lf(s: str) -> Vec<str> {
+    let out = Vec.new()
+    if s.len() == 0 { out.push(""); return out }
+    let start = 0u64
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        if std.text.byte(s, i) == 10u8 {
+            let end = if i > start && std.text.byte(s, i - 1) == 13u8 { i - 1 } else { i }
+            out.push(slice_bytes(s, start, end))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let tail_end = if n > start && std.text.byte(s, n - 1) == 13u8 { n - 1 } else { n }
+    out.push(slice_bytes(s, start, tail_end))
+    out
+}
+
+/// Counts 1-based line number at byte offset `offset`.
+pub fn line_at_offset(s: str, offset: u64) -> u64 {
+    let line = 1u64
+    let limit = if offset > s.len() { s.len() } else { offset }
+    let i = 0u64
+    while i < limit {
+        if std.text.byte(s, i) == 10u8 { line = line + 1 }
+        i = i + 1
+    }
+    line
+}
+
+/// Formats a u32 code point as "U+XXXX" (at least 4 uppercase hex digits).
+pub fn format_code_point(cp: u32) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("U+")
+    let digits = "0123456789ABCDEF"
+    let hex_rev = Vec.new()
+    let v = cp
+    if v == 0u32 { hex_rev.push(48u8) }
+    else {
+        while v > 0u32 {
+            hex_rev.push(std.text.byte(digits, (v % 16u32).to_u64()))
+            v = v / 16u32
+        }
+    }
+    while hex_rev.len() < 4 { hex_rev.push(48u8) }
+    let i = hex_rev.len()
+    while i > 0 { i = i - 1; b.push_byte(hex_rev[i]) }
+    b.finish()
+}
+
+/// Returns the POSIX basename of a path (converting backslashes to '/').
+pub fn posix_basename(raw: str) -> str {
+    let n = raw.len()
+    if n == 0 { return "" }
+    let end = n
+    while end > 0 {
+        let ch = std.text.byte(raw, end - 1)
+        if ch == 47u8 || ch == 92u8 { end = end - 1 } else { break }
+    }
+    if end == 0 { return "/" }
+    let start = end
+    while start > 0 {
+        let ch = std.text.byte(raw, start - 1)
+        if ch == 47u8 || ch == 92u8 { break }
+        start = start - 1
+    }
+    slice_bytes(raw, start, end)
+}
+
+/// Returns the POSIX directory name of a path, or "." if none.
+pub fn posix_dirname(raw: str) -> str {
+    let n = raw.len()
+    if n == 0 { return "." }
+    let end = n
+    while end > 0 && std.text.byte(raw, end - 1) == 47u8 { end = end - 1 }
+    if end == 0 { return "/" }
+    let pos = end
+    while pos > 0 && std.text.byte(raw, pos - 1) != 47u8 { pos = pos - 1 }
+    if pos == 0 { return "." }
+    while pos > 1 && std.text.byte(raw, pos - 1) == 47u8 { pos = pos - 1 }
+    slice_bytes(raw, 0, pos)
+}
+
+/// Joins a POSIX directory and relative segment and normalizes '.' and '..'.
+pub fn posix_join_norm(base: str, rel: str) -> str {
+    let raw = if std.text.starts_with(rel, "/") { rel }
+        else if base == "" || base == "." { rel }
+        else { std.text.concat(base, std.text.concat("/", rel)) }
+    let abs = std.text.starts_with(raw, "/")
+    let parts = std.text.split(raw, "/")
+    let stack: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < parts.len() {
+        let seg = parts[i]
+        if seg == "" || seg == "." { i = i + 1; continue }
+        if seg == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." { let _ = try stack.pop() }
+            else if !abs { stack.push("..") }
+        } else { stack.push(seg.clone()) }
+        i = i + 1
+    }
+    let out = std.text.Builder.new()
+    if abs { out.push_str("/") }
+    let j = 0u64
+    while j < stack.len() {
+        if j > 0 { out.push_str("/") }
+        out.push_str(stack[j])
+        j = j + 1
+    }
+    let res = out.finish()
+    if res == "" { if abs { "/" } else { "." } } else { res }
+}

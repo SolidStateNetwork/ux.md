@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.diff_review
+
+/// Single diff-review finding.
+pub struct DiffFinding {
+    pub severity: str,
+    pub rule: str,
+    pub file: str,
+    pub detail: str,
+}
+
+/// Summary report of a git diff blast-radius and policy review.
+pub struct DiffReport {
+    pub ok: bool,
+    pub changed_files: Vec<str>,
+    pub blast_radius: str,
+    pub file_limit: u64,
+    pub findings: Vec<DiffFinding>,
+}
+
+priv fn matches_any(patterns: Vec<str>, rel: str) -> bool {
+    let i = 0u64
+    while i < patterns.len() {
+        if ssn_core.glob_match(patterns[i], rel) { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Evaluates changed files and optional line counts against `AGENTS.md` Dev profile rules.
+pub fn evaluate_changes(
+    changed: Vec<str>,
+    agents_md: str,
+    allows: Vec<str>,
+    line_counts: Vec<u64>,
+    default_limit: u64,
+) -> DiffReport {
+    let prof = ssn_core.parse_dev_profile(agents_md)
+    let limit = if default_limit > 0 { default_limit } else { prof.file_limit }
+    let findings: Vec<DiffFinding> = Vec.new()
+    let i = 0u64
+    while i < changed.len() {
+        let rel = changed[i]
+        if matches_any(prof.do_not_edit, rel) {
+            findings.push(DiffFinding {
+                severity: "error",
+                rule: "do-not-edit",
+                file: rel.clone(),
+                detail: "File matches AGENTS.md do-not-edit glob",
+            })
+        }
+        if matches_any(prof.high_risk, rel) {
+            findings.push(DiffFinding {
+                severity: "warning",
+                rule: "high-risk",
+                file: rel.clone(),
+                detail: "File matches AGENTS.md high-risk glob",
+            })
+        }
+        if allows.len() > 0 && !matches_any(allows, rel) {
+            findings.push(DiffFinding {
+                severity: "error",
+                rule: "outside-allow",
+                file: rel.clone(),
+                detail: "File is outside --allow scope",
+            })
+        }
+        if i < line_counts.len() && limit > 0 && line_counts[i] > limit {
+            findings.push(DiffFinding {
+                severity: "warning",
+                rule: "file-limit",
+                file: rel.clone(),
+                detail: "Line count ${line_counts[i]} exceeds limit ${limit}",
+            })
+        }
+        i = i + 1
+    }
+    let errs = 0u64
+    i = 0
+    while i < findings.len() {
+        if findings[i].severity == "error" { errs = errs + 1 }
+        i = i + 1
+    }
+    let radius = if changed.len() <= 3 { "low" } else if changed.len() <= 10 { "medium" } else { "high" }
+    DiffReport {
+        ok: errs == 0,
+        changed_files: changed.clone(),
+        blast_radius: radius,
+        file_limit: limit,
+        findings: findings,
+    }
+}
+
+priv fn collect_allow_flags(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i + 1 < args.len() {
+        if args[i] == "--allow" { out.push(args[i + 1].clone()) }
+        i = i + 1
+    }
+    out
+}
+
+priv fn git_changed_files(staged: bool, base_ref: str) -> Vec<str> needs { std.sys.Process } {
+    let gargs: Vec<str> = Vec.new()
+    gargs.push("diff")
+    gargs.push("--name-only")
+    if staged { gargs.push("--cached") }
+    else if base_ref != "" { gargs.push("${base_ref}...HEAD") }
+    let res = ssn_tools.run_proc("git", gargs)
+    if !res.ok { return Vec.new() }
+    let lines = ssn_core.split_lines_lf(res.stdout)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if t != "" { out.push(t) }
+        i = i + 1
+    }
+    out
+}
+
+/// Formats a `DiffReport` as JSON or summary text.
+pub fn format_report(r: DiffReport, as_json: bool) -> str {
+    let b = std.text.Builder.new()
+    if as_json {
+        b.push_str("{\"ok\":")
+        b.push_str(if r.ok { "true" } else { "false" })
+        b.push_str(",\"blastRadius\":")
+        b.push_str(ssn_tools.json_str(r.blast_radius))
+        b.push_str(",\"fileLimit\":")
+        b.push_u64(r.file_limit)
+        b.push_str(",\"changed\":")
+        b.push_str(ssn_tools.json_str_array(r.changed_files))
+        b.push_str(",\"findings\":[")
+        let i = 0u64
+        while i < r.findings.len() {
+            if i > 0 { b.push_str(",") }
+            let f = r.findings[i]
+            b.push_str("{\"severity\":")
+            b.push_str(ssn_tools.json_str(f.severity))
+            b.push_str(",\"rule\":")
+            b.push_str(ssn_tools.json_str(f.rule))
+            b.push_str(",\"file\":")
+            b.push_str(ssn_tools.json_str(f.file))
+            b.push_str(",\"detail\":")
+            b.push_str(ssn_tools.json_str(f.detail))
+            b.push_str("}")
+            i = i + 1
+        }
+        b.push_str("]}\n")
+        return b.finish()
+    }
+    b.push_str("Diff review: changed=")
+    b.push_u64(r.changed_files.len())
+    b.push_str(" blast=")
+    b.push_str(r.blast_radius)
+    b.push_str(" limit=")
+    b.push_u64(r.file_limit)
+    b.push_str(" findings=")
+    b.push_u64(r.findings.len())
+    b.push_str("\n")
+    let i = 0u64
+    while i < r.findings.len() {
+        let f = r.findings[i]
+        b.push_str("  [")
+        b.push_str(f.severity)
+        b.push_str("] ")
+        b.push_str(f.rule)
+        b.push_str(" ")
+        b.push_str(f.file)
+        b.push_str(": ")
+        b.push_str(f.detail)
+        b.push_str("\n")
+        i = i + 1
+    }
+    b.finish()
+}
+
+/// Entrypoint for `ssn_tools.diff_review.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    let root = match ssn_tools.flag_val(args, "--root") { .Some(r) => r, .None => "." }
+    let staged = ssn_tools.has_flag(args, "--staged")
+    let base = match ssn_tools.flag_val(args, "--base") { .Some(b) => b, .None => "" }
+    let strict = ssn_tools.has_flag(args, "--strict")
+    let as_json = ssn_tools.has_flag(args, "--json")
+    let allows = collect_allow_flags(args)
+    let agents_md = match ssn_tools.read_opt(ssn_core.posix_join_norm(root, "AGENTS.md")) { .Some(s) => s, .None => "" }
+    let changed = git_changed_files(staged, base)
+    let counts: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < changed.len() {
+        let full = ssn_core.posix_join_norm(root, changed[i])
+        let n = match ssn_tools.read_opt(full) { .Some(txt) => ssn_tools.count_lines(txt), .None => 0u64 }
+        counts.push(n)
+        i = i + 1
+    }
+    let report = evaluate_changes(changed, agents_md, allows, counts, 240u64)
+    ssn_tools.write_stdout(format_report(report, as_json))
+    if !report.ok || (strict && report.findings.len() > 0) { std.sys.Process.exit(1u8) }
+}

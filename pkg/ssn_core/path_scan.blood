@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// A detected personal filesystem path hit.
+pub struct PathHit {
+    pub path: str,
+    pub username: str,
+    pub line: u64,
+}
+
+/// Checks whether a username is in the safe placeholder allowlist.
+priv fn is_safe_username(user: str) -> bool {
+    let low = std.text.ascii_lower_str(user)
+    low == "user" || low == "username" || low == "yourname" || low == "yourusername"
+        || low == "your-username" || low == "example" || low == "me" || low == "you"
+        || low == "runner" || low == "ubuntu" || low == "node" || low == "vscode"
+}
+
+/// Checks valid delimiter before a POSIX personal path (/Users/, /home/).
+priv fn is_path_lead_ok(s: str, idx: u64) -> bool {
+    if idx == 0 { return true }
+    let b = std.text.byte(s, idx - 1)
+    is_ws(b) || b == 39u8 || b == 34u8 || b == 96u8 || b == 61u8 || b == 40u8
+}
+
+/// Checks valid delimiter after a personal path username.
+priv fn is_path_tail_ok(s: str, idx: u64) -> bool {
+    if idx >= s.len() { return true }
+    let b = std.text.byte(s, idx)
+    is_ws(b) || b == 92u8 || b == 47u8 || b == 39u8 || b == 34u8 || b == 96u8
+        || b == 41u8 || b == 44u8 || b == 58u8 || b == 59u8
+}
+
+/// Attempts to read a personal path username starting at `us` and record a hit if unsafe.
+priv fn maybe_push_path(text: str, start: u64, us: u64, mut hits: Vec<PathHit>) {
+    let n = text.len()
+    if us >= n || !is_alpha(std.text.byte(text, us)) { return }
+    let ue = us + 1
+    while ue < n && ue - us < 64 && is_path_user_char(std.text.byte(text, ue)) { ue = ue + 1 }
+    if ue - us >= 2 && is_path_tail_ok(text, ue) {
+        let uname = slice_bytes(text, us, ue)
+        if !is_safe_username(uname) {
+            hits.push(PathHit {
+                path: slice_bytes(text, start, ue),
+                username: uname,
+                line: line_at_offset(text, start),
+            })
+        }
+    }
+}
+
+/// Scans text for personal filesystem paths (/Users/<name>, /home/<name>, C:\Users\<name>).
+pub fn scan_personal_paths(text: str) -> Vec<PathHit> {
+    let hits = Vec.new()
+    let n = text.len()
+    let prefixes = ["/Users/", "/home/"]
+    let pi = 0u64
+    while pi < prefixes.len() {
+        let pfx = prefixes[pi]
+        let pos = 0u64
+        while pos + pfx.len() < n {
+            match find_from_opt(text, pfx, pos) {
+                .None => { break }
+                .Some(idx) => {
+                    if is_path_lead_ok(text, idx) {
+                        maybe_push_path(text, idx, idx + pfx.len(), mut hits)
+                    }
+                    pos = idx + 1
+                }
+            }
+        }
+        pi = pi + 1
+    }
+    let i = 0u64
+    while i + 9 < n {
+        if is_wb_before(text, i) && is_alpha(std.text.byte(text, i))
+            && std.text.byte(text, i + 1) == 58u8 && std.text.byte(text, i + 2) == 92u8 {
+            let cur = i + 2
+            while cur < n && std.text.byte(text, cur) == 92u8 { cur = cur + 1 }
+            if matches_at_ci(text, cur, "users") {
+                cur = cur + 5
+                if cur < n && std.text.byte(text, cur) == 92u8 {
+                    while cur < n && std.text.byte(text, cur) == 92u8 { cur = cur + 1 }
+                    maybe_push_path(text, i, cur, mut hits)
+                }
+            }
+        }
+        i = i + 1
+    }
+    hits
+}

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ssn-memory": {
+      "command": "blood",
+      "args": ["run", "--read-only-store", "ssn.memory_mcp.main"]
+    },
+    "ux-md": {
+      "command": "blood",
+      "args": ["run", "--read-only-store", "ux.mcp.main"]
+    }
+  }
+}

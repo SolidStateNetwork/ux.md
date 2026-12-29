@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Runtime options parsed from hook env vars and CLI flags.
+pub struct HookRuntime {
+    pub harness: str,
+    pub event_name: str,
+    pub profile: str,
+    pub mode: str,
+    pub role: str,
+    pub disabled_hooks: Vec<str>,
+}
+
+/// Normalized PreToolUse / lifecycle event across Antigravity and Claude Code.
+pub struct HookEvent {
+    pub harness: str,
+    pub tool_name: str,
+    pub kind: str,
+    pub command: str,
+    pub target_paths: Vec<str>,
+    pub cwd: str,
+    pub session_id: str,
+    pub stop_loop_active: bool,
+    pub event_name: str,
+}
+
+/// Internal evaluation decision.
+pub struct HookDecision {
+    pub decision: str,
+    pub hook_id: str,
+    pub reason: str,
+    pub context: str,
+    pub continue_loop: bool,
+}
+
+/// Wire response written to stdout/stderr with process exit code.
+pub struct HookResponse {
+    pub stdout: str,
+    pub stderr: str,
+    pub exit_code: u8,
+}
+
+pub fn hook_allow() -> HookDecision {
+    HookDecision { decision: "allow", hook_id: "", reason: "", context: "", continue_loop: false }
+}
+
+pub fn hook_deny(hook_id: str, reason: str) -> HookDecision {
+    HookDecision { decision: "deny", hook_id: hook_id.clone(), reason: reason.clone(), context: "", continue_loop: false }
+}
+
+priv fn flag_or_eq(args: Vec<str>, name: str) -> str {
+    let pfx = std.text.concat(name, "=")
+    let i = 0u64
+    while i < args.len() {
+        if std.text.starts_with(args[i], pfx) { return ssn_core.slice_bytes(args[i], pfx.len(), args[i].len()) }
+        if args[i] == name && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        i = i + 1u64
+    }
+    ""
+}
+
+/// Resolves hook runtime settings from environment variables and CLI flags.
+pub fn resolve_hook_runtime(args: Vec<str>) -> HookRuntime needs { std.sys.Env } {
+    let h_raw = flag_or_eq(args, "--harness")
+    if h_raw == "" { h_raw = std.sys.Env.var("SSN_HOOK_HARNESS") ?? "claude" }
+    let harness = if std.text.ascii_lower_str(std.text.trim(h_raw)) == "antigravity" { "antigravity" } else { "claude" }
+    let en = std.text.ascii_lower_str(std.text.trim(std.sys.Env.var("SSN_HOOKS_ENABLED") ?? "true"))
+    let pr = std.text.ascii_lower_str(std.text.trim(std.sys.Env.var("SSN_HOOK_PROFILE") ?? "standard"))
+    let profile = if en == "0" || en == "false" || en == "no" || en == "off" { "off" }
+        else if pr == "off" || pr == "minimal" || pr == "standard" || pr == "strict" { pr } else { "standard" }
+    let mr = std.text.ascii_lower_str(std.text.trim(std.sys.Env.var("SSN_MODE") ?? "dev"))
+    let mode = if mr == "dev" || mr == "review" || mr == "research" { mr } else { "dev" }
+    let rr = std.text.ascii_lower_str(std.text.trim(std.sys.Env.var("SSN_ROLE") ?? "developer"))
+    let role = if rr == "" { "developer" } else { rr }
+    let dis: Vec<str> = Vec.new()
+    let parts = std.text.split(std.sys.Env.var("SSN_DISABLED_HOOKS") ?? "", ",")
+    let i = 0u64
+    while i < parts.len() {
+        let t = std.text.ascii_lower_str(std.text.trim(parts[i]))
+        if t != "" { dis.push(t) }
+        i = i + 1u64
+    }
+    HookRuntime { harness: harness, event_name: flag_or_eq(args, "--event"), profile: profile, mode: mode, role: role, disabled_hooks: dis }
+}
+
+/// Checks if a specific hook ID is enabled under the active profile and disabled list.
+pub fn is_hook_active(hook_id: str, rt: HookRuntime, allowed_profiles: Vec<str>) -> bool {
+    if rt.profile == "off" { return false }
+    let id_low = std.text.ascii_lower_str(std.text.trim(hook_id))
+    if id_low != "" && vec_has_str(rt.disabled_hooks, id_low) { return false }
+    vec_has_str(allowed_profiles, rt.profile)
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(.Str { value }) => value.clone(), .Some(_) | .None => "" }
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(.Bool { value }) => value, .Some(_) | .None => false }
+}
+
+priv fn j_obj_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(inner) => match try std.json.Value.parse(std.text.show(inner)) {
+            .Ok(owned) => owned,
+            .Err(_) => std.json.Value.Null,
+        },
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn resolve_ws_root(cand: str, fallback: str) -> str {
+    let t = std.text.trim(cand)
+    if t == "" { return fallback.clone() }
+    if ssn_core.posix_basename(t) == ".agents" { return ssn_core.posix_dirname(t) }
+    t
+}
+
+/// Normalizes an Antigravity or Claude Code JSON hook payload.
+pub fn normalize_hook_input(ev: std.json.Value, harness: str, fallback_cwd: str) -> HookEvent {
+    let is_agy = harness == "antigravity" || (ev.get_view("toolCall") is .Some(_))
+        || (ev.get_view("conversationId") is .Some(_)) || (ev.get_view("workspacePaths") is .Some(_))
+    let ev_name = j_str(ev, "hookEventName")
+    if ev_name == "" { ev_name = j_str(ev, "hook_event_name") }
+    if is_agy {
+        let tc = j_obj_or_null(ev, "toolCall")
+        let args = j_obj_or_null(tc, "args")
+        let tn = j_str(tc, "name")
+        let low = std.text.ascii_lower_str(tn)
+        let kind = if low == "run_command" { "shell" }
+            else if low == "write_to_file" || low == "write_file" || low == "create_file" { "write" }
+            else if low == "replace_file_content" || low == "multi_replace_file_content" || low == "edit_file" { "edit" }
+            else { "other" }
+        let cmd = j_str(args, "CommandLine"); if cmd == "" { cmd = j_str(args, "command") }
+        let target = j_str(args, "TargetFile")
+        if target == "" { target = j_str(args, "Path") }
+        if target == "" { target = j_str(args, "file_path") }
+        if target == "" { target = j_str(args, "path") }
+        let targets: Vec<str> = Vec.new()
+        if target != "" { targets.push(target) }
+        let ws0 = match ev.get_view("workspacePaths") {
+            .Some(.List { items }) => if items.len() > 0u64 { match items[0] { .Str { value } => value.clone(), _ => "" } } else { "" },
+            .Some(_) | .None => "",
+        }
+        let cwd_cand = j_str(args, "Cwd"); if cwd_cand == "" { cwd_cand = j_str(ev, "cwd") }; if cwd_cand == "" { cwd_cand = ws0 }
+        let stop_active = j_bool(ev, "continuationActive") || match ev.get_view("fullyIdle") { .Some(.Bool { value: false }) => true, .Some(_) | .None => false }
+        return HookEvent { harness: "antigravity", tool_name: tn, kind: kind, command: cmd, target_paths: targets, cwd: resolve_ws_root(cwd_cand, fallback_cwd), session_id: j_str(ev, "conversationId"), stop_loop_active: stop_active, event_name: ev_name }
+    }
+    let tn = j_str(ev, "tool_name"); if tn == "" { tn = j_str(ev, "toolName") }
+    let low = std.text.ascii_lower_str(tn)
+    let ti = if ev.get_view("tool_input") is .Some(_) { j_obj_or_null(ev, "tool_input") } else { j_obj_or_null(ev, "toolInput") }
+    let kind = if low == "bash" || low == "powershell" || low == "shell" { "shell" }
+        else if low == "write" { "write" }
+        else if low == "edit" || low == "multiedit" || low == "notebookedit" { "edit" } else { "other" }
+    let targets: Vec<str> = Vec.new()
+    let primary = j_str(ti, "file_path")
+    if primary == "" { primary = j_str(ti, "filePath") }
+    if primary == "" { primary = j_str(ti, "notebook_path") }
+    if primary == "" { primary = j_str(ti, "path") }
+    if primary != "" { targets.push(primary) }
+    match ti.get_view("edits") {
+        .Some(.List { items }) => {
+            let i = 0u64
+            while i < items.len() {
+                let ep = j_str(items[i], "file_path"); if ep == "" { ep = j_str(items[i], "filePath") }
+                if ep != "" && !vec_has_str(targets, ep) { targets.push(ep) }
+                i = i + 1u64
+            }
+        },
+        .Some(_) | .None => {},
+    }
+    let sid = j_str(ev, "session_id"); if sid == "" { sid = j_str(ev, "sessionId") }
+    HookEvent { harness: "claude", tool_name: tn, kind: kind, command: j_str(ti, "command"), target_paths: targets, cwd: resolve_ws_root(j_str(ev, "cwd"), fallback_cwd), session_id: sid, stop_loop_active: j_bool(ev, "stop_hook_active"), event_name: ev_name }
+}
+
+priv fn jq(s: str) -> str { ux_core.json_escape_str(s) }
+
+/// Formats a `PreToolUse` decision for Antigravity (always exit 0) or Claude Code (exit 2 on deny).
+pub fn format_pre_tool_response(res: HookDecision, harness: str) -> HookResponse {
+    let denied = res.decision == "deny"
+    let reason = std.text.trim(if res.reason != "" { res.reason } else if denied { "Blocked by SSN guardrail." } else { "" })
+    if harness == "antigravity" {
+        let out = if denied { std.text.concat("{\"decision\":\"deny\",\"reason\":", std.text.concat(jq(reason), "}")) }
+            else if reason != "" { std.text.concat("{\"decision\":\"allow\",\"reason\":", std.text.concat(jq(reason), "}")) }
+            else { "{\"decision\":\"allow\"}" }
+        return HookResponse { stdout: out, stderr: "", exit_code: 0u8 }
+    }
+    if denied { return HookResponse { stdout: "", stderr: std.text.concat("[SSN Hook] ", std.text.concat(reason, "\n")), exit_code: 2u8 } }
+    if res.context != "" {
+        return HookResponse { stdout: std.text.concat("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"additionalContext\":", std.text.concat(jq(res.context), "}}")), stderr: "", exit_code: 0u8 }
+    }
+    HookResponse { stdout: "", stderr: "", exit_code: 0u8 }
+}
+
+/// Formats a `SessionStart` or `Stop` lifecycle response for Antigravity or Claude Code.
+pub fn format_lifecycle_response(event_name: str, context: str, continue_loop: bool, reason: str, harness: str) -> HookResponse {
+    if event_name == "SessionStart" {
+        let ctx = std.text.trim(context)
+        if harness == "antigravity" {
+            let out = if ctx != "" { std.text.concat("{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":", std.text.concat(jq(ctx), "}}]}") ) } else { "{}" }
+            return HookResponse { stdout: out, stderr: "", exit_code: 0u8 }
+        }
+        let out = if ctx != "" { std.text.concat("{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":", std.text.concat(jq(ctx), "}}")) } else { "" }
+        return HookResponse { stdout: out, stderr: "", exit_code: 0u8 }
+    }
+    let clean_r = std.text.trim(if reason != "" { reason } else { "Resolve reported workspace hygiene issues before stopping." })
+    if harness == "antigravity" {
+        let out = if continue_loop { std.text.concat("{\"decision\":\"continue\",\"reason\":", std.text.concat(jq(clean_r), "}")) } else { "{\"decision\":\"allow\"}" }
+        return HookResponse { stdout: out, stderr: "", exit_code: 0u8 }
+    }
+    let out = if continue_loop { std.text.concat("{\"decision\":\"block\",\"reason\":", std.text.concat(jq(clean_r), "}")) } else { "" }
+    HookResponse { stdout: out, stderr: "", exit_code: 0u8 }
+}
+
+/// Reads stdin up to `max_bytes`; returns `(raw, truncated)`.
+pub fn read_bounded_stdin(max_bytes: u64) -> (str, bool) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new(); let chunk = std.bytes.Bytes.new(); let truncated = false
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        if out.len() + n > max_bytes {
+            let keep = max_bytes - out.len()
+            if keep > 0u64 { out.push_bytes(chunk.view_of()[0..keep]) }
+            truncated = true; break
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    (std.text.from_utf8_lossy(out.view_of()), truncated)
+}
+
+/// Writes a `HookResponse` to stdout/stderr and exits with `resp.exit_code`.
+pub fn emit_hook_response(resp: HookResponse) needs { std.sys.Stdio, std.sys.Process } {
+    if resp.stderr != "" { let _e = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(resp.stderr).view_of()) }
+    if resp.stdout != "" { let _o = try std.sys.Stdio.write_out(std.bytes.of_str(resp.stdout).view_of()) }
+    if resp.exit_code != 0u8 { std.sys.Process.exit(resp.exit_code) }
+}

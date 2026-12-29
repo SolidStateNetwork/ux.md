@@ -1,0 +1,238 @@
+namespace ux_core
+
+// Document validation rules for UX.md v1.0 (12 canonical checks).
+
+@derive(Copy)
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+pub struct Finding {
+    pub rule: str,
+    pub severity: Severity,
+    pub section: Option<str>,
+    pub message: str,
+}
+
+pub struct DocValidation {
+    pub findings: Vec<Finding>,
+    pub documented_routes: Vec<str>,
+    pub sections_found: Vec<u64>,
+    pub config: UxConfig,
+}
+
+pub fn severity_name(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+    }
+}
+
+pub fn count_errors(v: view DocValidation) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < v.findings.len() {
+        match v.findings.get_view(i) {
+            .Some(f) => { match f.severity { .Error => { n = n + 1 }, _ => {} } },
+            .None => {},
+        }
+        i = i + 1
+    }
+    n
+}
+
+pub fn count_warnings(v: view DocValidation) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < v.findings.len() {
+        match v.findings.get_view(i) {
+            .Some(f) => { match f.severity { .Warning => { n = n + 1 }, _ => {} } },
+            .None => {},
+        }
+        i = i + 1
+    }
+    n
+}
+
+priv fn push_finding(mut findings: Vec<Finding>, rule: str, sev: Severity, sec: Option<str>, msg: str) {
+    let sec_owned: Option<str> = match sec { .Some(s) => .Some(s.clone()), .None => .None }
+    let sev_owned: Severity = match sev { .Error => .Error, .Warning => .Warning, .Info => .Info }
+    findings.push(Finding { rule: rule.clone(), severity: sev_owned, section: sec_owned, message: msg.clone() })
+}
+
+priv fn find_section_line(slices: view Vec<SectionSlice>, num: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < slices.len() {
+        match slices.get_view(i) {
+            .Some(s) => { if s.num == num { return .Some(s.line_idx) } },
+            .None => {},
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn max_collapse_below(rules: view Vec<CollapseRule>) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < rules.len() {
+        match rules.get_view(i) {
+            .Some(r) => { if r.below_px > best { best = r.below_px } },
+            .None => {},
+        }
+        i = i + 1
+    }
+    best
+}
+
+priv fn check_frontmatter_rules(fm: view FrontmatterResult, mut findings: Vec<Finding>) {
+    if !fm.has_frontmatter {
+        push_finding(mut findings, "missing-frontmatter", .Error, .None, "Missing YAML frontmatter block at the top of UX.md.")
+        return
+    }
+    match fm.yaml_error {
+        .Some(msg) => push_finding(mut findings, "missing-frontmatter", .Error, .Some("frontmatter"), msg),
+        .None => {},
+    }
+    let i: u64 = 0
+    while i < fm.missing_keys.len() {
+        let k: str = str_at(fm.missing_keys, i)
+        push_finding(mut findings, "missing-frontmatter", .Error, .Some("frontmatter"), std.text.concat("Missing required frontmatter key: ", k))
+        i = i + 1
+    }
+    let sb: view ShellBudget = fm.config.shell_budget
+    let total: u64 = sb.left_nav_px + sb.right_panel_px + sb.outer_padding_px + sb.content_min_px
+    if total > sb.desktop_viewport {
+        if max_collapse_below(sb.collapse_priority) < sb.desktop_viewport {
+            push_finding(mut findings, "viewport-overflow", .Error, .Some("frontmatter.shell_budget"),
+                std.text.concat("Viewport budget overflow: total ", std.text.concat(u64_to_str(total), std.text.concat("px exceeds desktop_viewport ", std.text.concat(u64_to_str(sb.desktop_viewport), "px.")))))
+        }
+    }
+    let m: u64 = 0
+    while m < fm.missing_z_keys.len() {
+        push_finding(mut findings, "z-index-collision", .Error, .Some("frontmatter.z_index_scale"),
+            std.text.concat("Missing z_index_scale entry for: ", str_at(fm.missing_z_keys, m)))
+        m = m + 1
+    }
+    let zs: view ZIndexScale = fm.config.z_index_scale
+    let vals: [u64; 8] = [zs.base, zs.sticky, zs.navigation, zs.drawer, zs.modal, zs.popover, zs.toast, zs.tooltip]
+    let names: [str; 8] = ["base", "sticky", "navigation", "drawer", "modal", "popover", "toast", "tooltip"]
+    let prev_ok: bool = false
+    let prev_val: u64 = 0
+    let prev_name: str = ""
+    let z: u64 = 0
+    while z < 8 {
+        if !vec_contains_str(fm.missing_z_keys, names[z]) {
+            if prev_ok && vals[z] <= prev_val {
+                push_finding(mut findings, "z-index-collision", .Error, .Some("frontmatter.z_index_scale"),
+                    std.text.concat("Z-index collision or inversion: ", std.text.concat(names[z], std.text.concat(" must be greater than ", prev_name))))
+            }
+            prev_val = vals[z]
+            prev_name = names[z]
+            prev_ok = true
+        }
+        z = z + 1
+    }
+}
+
+pub fn validate_document(raw: str, has_sibling_design_md: bool) -> DocValidation {
+    let fm: FrontmatterResult = parse_frontmatter(raw)
+    let findings: Vec<Finding> = Vec.new()
+    check_frontmatter_rules(fm, mut findings)
+    let parsed: ParsedSections = parse_sections(fm.body)
+    let prev_line: Option<u64> = .None
+    let prev_num: u64 = 0
+    let num: u64 = 0
+    while num < 12 {
+        match find_section_line(parsed.slices, num) {
+            .None => push_finding(mut findings, "missing-sections", .Error, .Some(std.text.concat("section-", u64_to_str(num))),
+                std.text.concat("Missing required canonical section: ## ", canonical_section_title(num))),
+            .Some(li) => {
+                match prev_line {
+                    .Some(pl) => {
+                        if li < pl {
+                            push_finding(mut findings, "section-order", .Warning, .Some(std.text.concat("section-", u64_to_str(num))),
+                                std.text.concat("Section ", std.text.concat(u64_to_str(num), std.text.concat(" appears before Section ", u64_to_str(prev_num)))))
+                        }
+                    },
+                    .None => {},
+                }
+                prev_line = .Some(li)
+                prev_num = num
+            },
+        }
+        num = num + 1
+    }
+    let def_arch: Vec<str> = Vec.new()
+    let ai: u64 = 0
+    while ai < parsed.archetypes.len() {
+        match parsed.archetypes.get_view(ai) {
+            .Some(a) => vec_push_unique(mut def_arch, a.id.clone()),
+            .None => {},
+        }
+        ai = ai + 1
+    }
+    if find_section_line(parsed.slices, 3).is_some() && def_arch.len() == 0 {
+        push_finding(mut findings, "missing-archetypes", .Error, .Some("section-3"),
+            "Section 3 defines no parseable archetypes. Use heading format \"### Archetype: <ArchetypeID>\".")
+    }
+    let used_arch: Vec<str> = Vec.new()
+    let doc_routes: Vec<str> = Vec.new()
+    let ri: u64 = 0
+    while ri < parsed.routes.len() {
+        match parsed.routes.get_view(ri) {
+            .Some(row) => {
+                vec_push_unique(mut doc_routes, row.route.clone())
+                vec_push_unique(mut used_arch, row.archetype.clone())
+                if def_arch.len() > 0 && !vec_contains_str(def_arch, row.archetype) {
+                    push_finding(mut findings, "broken-route-ref", .Error, .Some("section-4"),
+                        std.text.concat("Route references unknown Archetype: ", row.archetype))
+                }
+                if is_placeholder_cell(row.entry_trigger, true) || is_placeholder_cell(row.primary_action, true) || is_placeholder_cell(row.exit_fallback, true) {
+                    push_finding(mut findings, "dead-end-flow", .Error, .Some("section-4"),
+                        std.text.concat("Route has incomplete reachability contract: ", row.route))
+                }
+            },
+            .None => {},
+        }
+        ri = ri + 1
+    }
+    let di: u64 = 0
+    while di < def_arch.len() {
+        let arch: str = str_at(def_arch, di)
+        if !vec_contains_str(used_arch, arch) {
+            push_finding(mut findings, "orphaned-archetype", .Warning, .Some("section-3"),
+                std.text.concat("Archetype defined in Section 3 is not assigned to any route in Section 4: ", arch))
+        }
+        di = di + 1
+    }
+    if find_section_line(parsed.slices, 6).is_some() {
+        if parsed.states.len() == 0 {
+            push_finding(mut findings, "incomplete-state-matrix", .Error, .Some("section-6"),
+                "Section 6 contains no valid 4-state matrix rows (View | Loading | Empty | Error | Populated).")
+        } else {
+            let si: u64 = 0
+            while si < parsed.states.len() {
+                match parsed.states.get_view(si) {
+                    .Some(st) => {
+                        if is_placeholder_cell(st.loading, false) || is_placeholder_cell(st.empty, false) || is_placeholder_cell(st.error, false) || is_placeholder_cell(st.populated, false) {
+                            push_finding(mut findings, "incomplete-state-matrix", .Error, .Some("section-6"),
+                                std.text.concat("View in Section 6 is missing one or more required states: ", st.view_name))
+                        }
+                    },
+                    .None => {},
+                }
+                si = si + 1
+            }
+        }
+    }
+    check_prose_rules(raw, mut findings)
+    if has_sibling_design_md && fm.config.token_source != "DESIGN.md" {
+        push_finding(mut findings, "design-md-mismatch", .Warning, .Some("frontmatter.token_source"),
+            "Sibling DESIGN.md exists in the directory, but UX.md frontmatter does not declare token_source: \"DESIGN.md\".")
+    }
+    DocValidation { findings: findings, documented_routes: doc_routes, sections_found: parsed.found_nums, config: fm.config }
+}

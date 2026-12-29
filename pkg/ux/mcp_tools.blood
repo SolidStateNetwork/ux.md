@@ -1,0 +1,177 @@
+namespace ux
+
+// MCP catalog definitions (6 tools, 2 resources) and in-process handlers.
+
+priv fn schema_or_empty(raw: str) -> mcp.Schema {
+    match try mcp.Schema.parse(raw) {
+        .Ok(s) => s,
+        .Err(_) => mcp.Schema.empty_object(),
+    }
+}
+
+priv fn make_tool(name: str, desc: str, schema_json: str) -> mcp.Tool {
+    mcp.Tool.new(name.clone(), desc.clone(), schema_or_empty(schema_json))
+}
+
+priv fn json_get_str(val: view std.json.Value, key: str) -> Option<str> {
+    match val.get_view(key) {
+        .Some(v) => match v.as_str_view() {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_get_bool(val: view std.json.Value, key: str) -> bool {
+    match val.get_view(key) {
+        .Some(v) => match v.as_bool() { .Some(b) => b, .None => false },
+        .None => false,
+    }
+}
+
+pub fn build_mcp_tools() -> Vec<mcp.Tool> {
+    let tools: Vec<mcp.Tool> = Vec.new()
+    tools.push(make_tool(
+        "ux_extract",
+        "Scan a Blood repository directory and return structured UX metadata JSON.",
+        "{\"type\":\"object\",\"properties\":{\"directory\":{\"type\":\"string\",\"description\":\"Target directory to scan.\"},\"output\":{\"type\":\"string\",\"description\":\"Optional output JSON file path.\"}}}",
+    ))
+    tools.push(make_tool(
+        "ux_generate",
+        "Generate a 12-section UX.md v1.0 specification from an archetype, product preset, or scan file.",
+        "{\"type\":\"object\",\"properties\":{\"archetype\":{\"type\":\"string\",\"enum\":[\"b2b-saas-workspace\",\"ai-chat-canvas\",\"analytics-dashboard\",\"ecommerce-storefront\",\"developer-tool\"]},\"preset\":{\"type\":\"string\",\"enum\":[\"linear\",\"chatgpt-canvas\",\"claude-artifacts\",\"stripe-dashboard\",\"datadog\",\"shopify-storefront\",\"supabase-studio\",\"vercel-console\"]},\"project\":{\"type\":\"string\"},\"profile\":{\"type\":\"string\",\"enum\":[\"web-app\",\"mobile-native\",\"desktop-app\",\"terminal-tui\"]},\"from_scan\":{\"type\":\"string\"},\"output\":{\"type\":\"string\"}}}",
+    ))
+    tools.push(make_tool(
+        "ux_validate",
+        "Validate a UX.md file against 12 structural rules and 5 Blood code-contract rules.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"strict\":{\"type\":\"boolean\"},\"check_code\":{\"type\":\"boolean\"},\"source_dir\":{\"type\":\"string\"}}}",
+    ))
+    tools.push(make_tool(
+        "ux_scaffold",
+        "Generate 5 pure Blood UX layout primitive modules from a UX.md specification.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"}}}",
+    ))
+    tools.push(make_tool(
+        "ux_preview",
+        "Render a standalone offline HTML wireframe and breakpoint simulator from UX.md.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\"},\"output\":{\"type\":\"string\"}}}",
+    ))
+    tools.push(make_tool(
+        "ux_diff",
+        "Compare two UX.md files and report route, archetype, budget, and threshold diffs as JSON.",
+        "{\"type\":\"object\",\"properties\":{\"old_file\":{\"type\":\"string\"},\"new_file\":{\"type\":\"string\"}},\"required\":[\"old_file\",\"new_file\"]}",
+    ))
+    tools
+}
+
+pub fn spec_resource_uri(root_dir: str) -> str {
+    let p: str = join_path(root_dir, "docs/spec.md")
+    if is_abs_path(p) { "file://${p}" } else { "file:///${p}" }
+}
+
+pub fn schema_resource_uri(root_dir: str) -> str {
+    let p: str = join_path(root_dir, "schema/ux-md.schema.json")
+    if is_abs_path(p) { "file://${p}" } else { "file:///${p}" }
+}
+
+pub fn build_mcp_resources(root_dir: str) -> Vec<mcp.Resource> {
+    let items: Vec<mcp.Resource> = Vec.new()
+    items.push(mcp.Resource {
+        uri: spec_resource_uri(root_dir),
+        name: "UX.md v1.0 Specification",
+        description: .Some("Formal 12-section specification and YAML frontmatter contract for UX.md."),
+        mime_type: .Some("text/markdown"),
+    })
+    items.push(mcp.Resource {
+        uri: schema_resource_uri(root_dir),
+        name: "UX.md v1.0 JSON Schema",
+        description: .Some("JSON Schema Draft 2020-12 for UX.md YAML frontmatter validation."),
+        mime_type: .Some("application/schema+json"),
+    })
+    items
+}
+
+pub fn build_mcp_catalog(root_dir: str) -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: build_mcp_tools(),
+        resources: .Static(build_mcp_resources(root_dir)),
+    })?
+}
+
+pub fn read_mcp_resource(root_dir: str, requested_uri: str) -> Vec<mcp.Resource.Contents> needs { std.sys.Fs } {
+    let is_schema: bool = std.text.ends_with(requested_uri, ".json")
+    let rel: str = if is_schema { "schema/ux-md.schema.json" } else { "docs/spec.md" }
+    let text: str = read_text_opt(join_path(root_dir, rel)).unwrap_or("")
+    let uri: str = if requested_uri.len() > 0 { requested_uri.clone() }
+        else if is_schema { schema_resource_uri(root_dir) }
+        else { spec_resource_uri(root_dir) }
+    let mime: str = if is_schema { "application/schema+json" } else { "text/markdown" }
+    let out: Vec<mcp.Resource.Contents> = Vec.new()
+    out.push(.Text { uri, mime_type: .Some(mime), text })
+    out
+}
+
+pub fn handle_mcp_tool(name: str, args_raw: str) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let parsed: std.json.Value = match try std.json.Value.parse(args_raw) {
+        .Ok(v) => v,
+        .Err(_) => { return mcp.Tool.Result.error("Invalid JSON arguments for tool: ${name}") },
+    }
+    if name == "ux_extract" {
+        let dir: str = json_get_str(parsed, "directory").unwrap_or(".")
+        let json: str = extract_to_json(dir)
+        match json_get_str(parsed, "output") {
+            .Some(out_path) => match write_text_file(out_path, "${json}\n") {
+                .Some(err) => mcp.Tool.Result.error(err),
+                .None => mcp.Tool.Result.text("Extracted UX context to: ${out_path}"),
+            },
+            .None => mcp.Tool.Result.text(json),
+        }
+    } else if name == "ux_generate" {
+        let out_path: str = json_get_str(parsed, "output").unwrap_or("UX.md")
+        let opts: GenerateOptions = GenerateOptions {
+            preset: json_get_str(parsed, "preset"),
+            archetype: json_get_str(parsed, "archetype"),
+            project: json_get_str(parsed, "project"),
+            profile: json_get_str(parsed, "profile"),
+            from_scan: json_get_str(parsed, "from_scan"),
+            output: out_path.clone(),
+        }
+        let (ok, payload, arch) = generate_spec_content(opts)
+        if !ok { return mcp.Tool.Result.error(payload) }
+        match write_text_file(out_path, payload) {
+            .Some(err) => mcp.Tool.Result.error(err),
+            .None => mcp.Tool.Result.text("PASS: Generated ${out_path} (archetype: ${arch})"),
+        }
+    } else if name == "ux_validate" {
+        let file: str = json_get_str(parsed, "file").unwrap_or("UX.md")
+        let strict: bool = json_get_bool(parsed, "strict")
+        let check_code: bool = json_get_bool(parsed, "check_code")
+        let rep: ValidateReport = validate_file(file, check_code, json_get_str(parsed, "source_dir"), strict)
+        let json: str = format_validate_json(rep)
+        if rep.valid { mcp.Tool.Result.text(json) } else { mcp.Tool.Result.error(json) }
+    } else if name == "ux_scaffold" {
+        let rep: ScaffoldReport = scaffold_from_file(
+            json_get_str(parsed, "file").unwrap_or("UX.md"),
+            json_get_str(parsed, "out_dir").unwrap_or("src/ux"),
+        )
+        if rep.ok { mcp.Tool.Result.text(rep.message) } else { mcp.Tool.Result.error(rep.message) }
+    } else if name == "ux_preview" {
+        let file: str = json_get_str(parsed, "file").unwrap_or("UX.md")
+        let out_path: str = json_get_str(parsed, "output").unwrap_or("ux-preview.html")
+        match preview_to_file(file, out_path) {
+            .Some(err) => mcp.Tool.Result.error(err),
+            .None => mcp.Tool.Result.text("PASS: Wrote UX.md wireframe preview to ${out_path}"),
+        }
+    } else if name == "ux_diff" {
+        match (json_get_str(parsed, "old_file"), json_get_str(parsed, "new_file")) {
+            (.Some(o), .Some(n)) => {
+                let (ok, out) = diff_files(o, n, true)
+                if ok { mcp.Tool.Result.text(out) } else { mcp.Tool.Result.error(out) }
+            },
+            _ => mcp.Tool.Result.error("ux_diff requires both old_file and new_file."),
+        }
+    } else {
+        mcp.Tool.Result.error("Unknown tool: ${name}")
+    }
+}

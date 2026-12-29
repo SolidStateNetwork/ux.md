@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// A stored memory record in `bsqlite`.
+pub struct MemoryRecord {
+    pub id: str,
+    pub kind: str,
+    pub scope: str,
+    pub title: str,
+    pub body: str,
+    pub tags_json: str,
+    pub source_harness: str,
+    pub status: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+/// One ranked search result returned by FTS5 BM25 search.
+pub struct MemorySearchHit {
+    pub id: str,
+    pub kind: str,
+    pub scope: str,
+    pub title: str,
+    pub excerpt: str,
+    pub score: f64,
+    pub updated_at: str,
+}
+
+/// An atomic learned instinct candidate.
+pub struct InstinctRecord {
+    pub id: str,
+    pub trigger: str,
+    pub action: str,
+    pub domain: str,
+    pub confidence: f64,
+    pub evidence_count: i64,
+    pub status: str,
+    pub updated_at: str,
+}
+
+/// Health report returned by `memory_doctor`.
+pub struct MemoryDoctor {
+    pub ok: bool,
+    pub db_path: str,
+    pub journal_mode: str,
+    pub integrity_ok: bool,
+    pub fts_synced: bool,
+    pub memory_count: i64,
+    pub instinct_count: i64,
+    pub issues: Vec<str>,
+}
+
+/// Checks if `kind` is an allowed SSN memory kind.
+pub fn is_valid_mem_kind(k: str) -> bool {
+    k == "note" || k == "context" || k == "decision" || k == "fact"
+        || k == "handoff" || k == "lesson" || k == "preference" || k == "runbook"
+}
+
+/// Checks if `scope` is an allowed SSN memory scope.
+pub fn is_valid_mem_scope(s: str) -> bool {
+    s == "project" || s == "team" || s == "session"
+}
+
+/// Checks if `s` is a valid slug (`^[a-z0-9][a-z0-9._-]{0,79}$`).
+pub fn is_valid_slug(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 80u64 { return false }
+    let b0 = std.text.byte(s, 0u64)
+    if !((b0 >= 97u8 && b0 <= 122u8) || ssn_core.is_digit(b0)) { return false }
+    let i = 1u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if !((b >= 97u8 && b <= 122u8) || ssn_core.is_digit(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Checks if `s` is a valid `mem_*` identifier (`^mem_[a-z0-9][a-z0-9_-]{2,80}$`).
+pub fn is_valid_mem_id(s: str) -> bool {
+    if !std.text.starts_with(s, "mem_") || s.len() < 7u64 || s.len() > 85u64 { return false }
+    let b4 = std.text.byte(s, 4u64)
+    if !((b4 >= 97u8 && b4 <= 122u8) || ssn_core.is_digit(b4)) { return false }
+    let i = 5u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if !((b >= 97u8 && b <= 122u8) || ssn_core.is_digit(b) || b == 95u8 || b == 45u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Resolves the memory database path from a root directory, explicit `.sqlite`/`.db` path, or `:memory:`.
+pub fn resolve_memory_db_path(target: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if target == ":memory:" { return .Ok((":memory:", "")) }
+    let low = std.text.ascii_lower_str(target)
+    if std.text.ends_with(low, ".sqlite") || std.text.ends_with(low, ".sqlite3") || std.text.ends_with(low, ".db") {
+        if is_symlink(target) { return .Err(std.text.concat("Refusing symbolic link in memory path: ", target)) }
+        let dir = ssn_core.posix_dirname(target)
+        if is_symlink(dir) { return .Err(std.text.concat("Refusing symbolic link in memory dir: ", dir)) }
+        return .Ok((target.clone(), ""))
+    }
+    let ai_dir = join_path(target, ".ai")
+    let local_dir = join_path(ai_dir, ".local")
+    let db_path = join_path(local_dir, "memory.sqlite")
+    if is_symlink(ai_dir) || is_symlink(local_dir) || is_symlink(db_path) {
+        return .Err(std.text.concat("Refusing symbolic link in memory path: ", db_path))
+    }
+    .Ok((db_path, local_dir))
+}
+
+/// SQL DDL statements creating `memories`, `memories_fts` (FTS5), sync triggers, and `instincts`.
+pub fn memory_schema_stmts() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]', source_harness TEXT NOT NULL DEFAULT 'ssn', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_memories_kind_scope ON memories(kind, scope, updated_at DESC)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(title, body, tags, tokenize='porter unicode61')",
+        "CREATE TRIGGER IF NOT EXISTS trg_memories_ai AFTER INSERT ON memories BEGIN INSERT INTO memories_fts(rowid, title, body, tags) VALUES (NEW.rowid, NEW.title, NEW.body, NEW.tags); END",
+        "CREATE TRIGGER IF NOT EXISTS trg_memories_ad AFTER DELETE ON memories BEGIN DELETE FROM memories_fts WHERE rowid = OLD.rowid; END",
+        "CREATE TRIGGER IF NOT EXISTS trg_memories_au AFTER UPDATE ON memories BEGIN DELETE FROM memories_fts WHERE rowid = OLD.rowid; INSERT INTO memories_fts(rowid, title, body, tags) VALUES (NEW.rowid, NEW.title, NEW.body, NEW.tags); END",
+        "CREATE TABLE IF NOT EXISTS instincts (id TEXT PRIMARY KEY, trigger_text TEXT NOT NULL, action_text TEXT NOT NULL, domain TEXT NOT NULL DEFAULT 'general', confidence REAL NOT NULL, evidence_count INTEGER NOT NULL DEFAULT 1, evidence_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'candidate', promoted_to TEXT, updated_at TEXT NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS idx_instincts_conf ON instincts(confidence DESC, updated_at DESC)",
+    ]
+}
+
+/// Converts a UTF-8 `str` into a `bsqlite.OwnedVal.Text`.
+pub fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+/// Extracts a `str` from a `bsqlite.RowSet` cell safely.
+pub fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => match v {
+            .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+            .Int(n) => std.text.show(n),
+            .Real(f) => std.text.show(f),
+            .Blob(_) | .Null => "",
+        },
+        .None => "",
+    }
+}
+
+/// Extracts an `i64` from a `bsqlite.RowSet` cell safely.
+pub fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => match v { .Int(n) => n, .Real(f) => f.to_i64(), .Text(_) | .Blob(_) | .Null => 0i64 },
+        .None => 0i64,
+    }
+}
+
+/// Extracts an `f64` from a `bsqlite.RowSet` cell safely.
+pub fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rs.cell(row, col) {
+        .Some(v) => match v { .Real(f) => f, .Int(n) => n.to_f64(), .Text(_) | .Blob(_) | .Null => 0.0 },
+        .None => 0.0,
+    }
+}
+
+/// Computes `log2(n)` for small positive integer evidence counts cleanly without libm.
+pub fn approx_log2(n: i64) -> f64 {
+    if n <= 1i64 { return 0.0 }
+    let x: f64 = n.to_f64()
+    let k: f64 = 0.0
+    while x >= 2.0 { x = x * 0.5; k = k + 1.0 }
+    // Linear + quadratic refinement on [1, 2): log2(1+u) ~ u*(1.4427 - 0.4427*u)
+    let u = x - 1.0
+    k + u * (1.4427 - 0.4427 * u)
+}
+
+/// Extracts up to 16 unique alphanumeric word tokens from a search query for `bsqlite` FTS5.
+pub fn extract_fts_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.text.Builder.new()
+    let i = 0u64
+    while i < raw.len() && out.len() < 16u64 {
+        let ch = std.text.byte(raw, i)
+        if ssn_core.is_word(ch) {
+            cur.push_byte(ch)
+        } else if cur.len() > 0u64 {
+            let tok = std.text.ascii_lower_str(cur.finish())
+            if !vec_has_str(out, tok) { out.push(tok) }
+            cur = std.text.Builder.new()
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 && out.len() < 16u64 {
+        let tok = std.text.ascii_lower_str(cur.finish())
+        if !vec_has_str(out, tok) { out.push(tok) }
+    }
+    out
+}

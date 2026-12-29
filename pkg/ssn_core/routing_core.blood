@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Indexed skill document for hybrid BM25F + char n-gram RRF routing evaluation.
+pub struct SkillDoc { pub name: str, pub description: str, pub headings: str, pub body: str }
+
+/// A prompt test case mapped to its expected skill name.
+pub struct RoutingPrompt { pub expected: str, pub prompt: str }
+
+/// Result for a single routing evaluation prompt.
+pub struct RoutingResult {
+    pub expected: str,
+    pub predicted: str,
+    pub hit: bool,
+    pub skipped: bool,
+    pub score: f64,
+    pub prompt: str,
+}
+
+/// Aggregate routing evaluation report.
+pub struct RoutingReport {
+    pub ok: bool,
+    pub skills_indexed: u64,
+    pub evaluated: u64,
+    pub skipped: u64,
+    pub correct: u64,
+    pub wrong_loads: u64,
+    pub top1: f64,
+    pub results: Vec<RoutingResult>,
+}
+
+priv const EMBED_DIM: u64 = 512u64
+priv const RRF_K: f64 = 60.0
+priv const BM25_K1: f64 = 1.5
+priv const BM25_B: f64 = 0.75
+
+/// Default 16-prompt routing corpus covering the 8 bundled SolidStateNetwork skills.
+pub fn default_corpus() -> Vec<RoutingPrompt> {
+    let out = Vec.new()
+    out.push(RoutingPrompt { expected: "ssn-dev", prompt: "Map the repository topology and run TDD red-green-refactor with diff blast-radius review" })
+    out.push(RoutingPrompt { expected: "ssn-dev", prompt: "Check git worktree merge-tree conflicts and plan an L2 multi-file brownfield onboarding refactor" })
+    out.push(RoutingPrompt { expected: "ssn-ship", prompt: "Poll GitHub CheckRun and StatusContext checks then squash merge PR 42 and delete branch" })
+    out.push(RoutingPrompt { expected: "ssn-ship", prompt: "Rebase feature branch, open pull request, wait for CI with bounded retries, and ship" })
+    out.push(RoutingPrompt { expected: "ssn-security", prompt: "Audit package lockfile dependencies and GitHub Actions pull_request_target workflow pinning" })
+    out.push(RoutingPrompt { expected: "ssn-security", prompt: "Review authentication input validation, cryptography hygiene, and property-based security tests" })
+    out.push(RoutingPrompt { expected: "ssn-design", prompt: "Author a 17-section DESIGN.md v2 visual token specification with L1-L4 color tiers and typography scale" })
+    out.push(RoutingPrompt { expected: "ssn-design", prompt: "Validate spacing, radius, elevation tokens, contrast, and clean UI copy rules in DESIGN.md" })
+    out.push(RoutingPrompt { expected: "ssn-ux", prompt: "Generate a 12-section UX.md v1 structural spec with route graph and 4-state view matrix" })
+    out.push(RoutingPrompt { expected: "ssn-ux", prompt: "Validate loading empty error populated view states and responsive breakpoint reflow in UX.md" })
+    out.push(RoutingPrompt { expected: "ssn-visual-audit", prompt: "Run headless Chrome CDP visual layout audit, WCAG contrast ratio check, and technical SEO snapshot" })
+    out.push(RoutingPrompt { expected: "ssn-visual-audit", prompt: "Capture multi-viewport screenshots and render a 2x showcase card without Playwright" })
+    out.push(RoutingPrompt { expected: "ssn-canvas", prompt: "Start the offline loopback annotation server to review HTML mockups with Shadow-DOM comments" })
+    out.push(RoutingPrompt { expected: "ssn-canvas", prompt: "Await human verdict on a UX.md preview canvas over localhost SSE live reload" })
+    out.push(RoutingPrompt { expected: "ssn-docs", prompt: "Rewrite README.md for this CLI tool repository archetype with verified commands and plain English" })
+    out.push(RoutingPrompt { expected: "ssn-docs", prompt: "Sync README documentation flags against the repo and remove hype copy" })
+    out
+}
+
+priv fn is_stopword(w: str) -> bool {
+    w == "a" || w == "an" || w == "and" || w == "are" || w == "as" || w == "at" || w == "be" || w == "by"
+        || w == "for" || w == "from" || w == "in" || w == "is" || w == "it" || w == "of" || w == "on"
+        || w == "or" || w == "that" || w == "the" || w == "this" || w == "to" || w == "use" || w == "when" || w == "with"
+}
+
+priv fn tokenize(text: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(text); let out = Vec.new(); let cur = std.text.Builder.new(); let i = 0u64
+    while i < low.len() {
+        let b = std.text.byte(low, i)
+        if is_alnum(b) { cur.push_byte(b) }
+        else if cur.len() > 0 {
+            let tok = cur.finish(); if tok.len() >= 2 && !is_stopword(tok) { out.push(tok) }; cur = std.text.Builder.new()
+        }
+        i = i + 1
+    }
+    if cur.len() > 0 { let tok = cur.finish(); if tok.len() >= 2 && !is_stopword(tok) { out.push(tok) } }
+    out
+}
+
+priv fn fnv1a_32_slice(s: str, from: u64, len: u64) -> u32 {
+    let h = 0x811c9dc5u32; let i = 0u64
+    while i < len { h = (h ^ std.text.byte(s, from + i).to_u32()).wrapping_mul(0x01000193u32); i = i + 1 }
+    h
+}
+
+priv fn embed_ngrams(text: str) -> Vec<f64> {
+    let vec = Vec.new(); let i = 0u64
+    while i < EMBED_DIM { vec.push(0.0); i = i + 1 }
+    let low = std.text.ascii_lower_str(text); let norm_b = std.text.Builder.new(); norm_b.push_str(" "); let last_sp = true
+    i = 0
+    while i < low.len() {
+        let b = std.text.byte(low, i)
+        if is_alnum(b) { norm_b.push_byte(b); last_sp = false }
+        else if !last_sp { norm_b.push_str(" "); last_sp = true }
+        i = i + 1
+    }
+    if !last_sp { norm_b.push_str(" ") }
+    let norm = norm_b.finish(); let nlen = norm.len(); let gram_ns = [3u64, 4u64]; let gi = 0u64
+    while gi < 2 {
+        let n = gram_ns[gi]
+        if nlen >= n {
+            let pos = 0u64
+            while pos + n <= nlen {
+                let h = fnv1a_32_slice(norm, pos, n)
+                let slot = h.to_u64() % EMBED_DIM
+                vec[slot] = vec[slot] + (if (h & 1u32) != 0u32 { 1.0 } else { -1.0 })
+                pos = pos + 1
+            }
+        }
+        gi = gi + 1
+    }
+    let mag = 0.0; i = 0; while i < EMBED_DIM { mag = mag + vec[i] * vec[i]; i = i + 1 }
+    if mag > 0.0 { let inv = 1.0 / std.f64.sqrt(mag); i = 0; while i < EMBED_DIM { vec[i] = vec[i] * inv; i = i + 1 } }
+    vec
+}
+
+priv fn cosine_sim(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let sum = 0.0; let i = 0u64
+    while i < EMBED_DIM { sum = sum + a[i] * b[i]; i = i + 1 }
+    sum
+}
+
+priv fn count_tf(tokens: Vec<str>, term: str) -> f64 {
+    let c: f64 = 0.0; let i = 0u64
+    while i < tokens.len() { if tokens[i] == term { c = c + 1.0f64 }; i = i + 1 }
+    c
+}
+
+priv fn has_tok(tokens: Vec<str>, term: str) -> bool {
+    let i = 0u64
+    while i < tokens.len() { if tokens[i] == term { return true }; i = i + 1 }
+    false
+}
+
+priv fn rank_scores(names: Vec<str>, scores: Vec<f64>) -> Vec<u64> {
+    let n = names.len(); let ranks = Vec.new(); let i = 0u64
+    while i < n {
+        let r = 1u64; let j = 0u64
+        while j < n {
+            if j != i && (scores[j] > scores[i] || (scores[j] == scores[i] && std.text.cmp(names[j], names[i]) == .Less)) { r = r + 1 }
+            j = j + 1
+        }
+        ranks.push(r); i = i + 1
+    }
+    ranks
+}
+
+priv fn bm25_tf(tokens: Vec<str>, term: str, weight: f64, avg_len: f64) -> f64 {
+    let tf = count_tf(tokens, term)
+    if tf <= 0.0 { return 0.0 }
+    weight * (tf / (1.0 - BM25_B + BM25_B * (tokens.len().to_f64() / avg_len)))
+}
+
+/// Evaluates BM25F + FNV-1a char n-gram cosine similarity + RRF (k=60) routing over `docs`.
+pub fn evaluate_routing(docs: Vec<SkillDoc>, corpus: Vec<RoutingPrompt>, min_top1: f64) -> RoutingReport {
+    let n_docs = docs.len()
+    let names = Vec.new(); let f_name = Vec.new(); let f_desc = Vec.new(); let f_head = Vec.new(); let f_body = Vec.new(); let vecs = Vec.new()
+    let avg_n = 0.0; let avg_d = 0.0; let avg_h = 0.0; let avg_b = 0.0; let i = 0u64
+    while i < n_docs {
+        let d = docs[i]; names.push(d.name.clone())
+        let tn = tokenize(std.text.concat(d.name, std.text.concat(" ", std.text.replace(d.name, "-", " "))))
+        let td = tokenize(d.description); let th = tokenize(d.headings); let tb = tokenize(d.body)
+        avg_n = avg_n + (if tn.len() > 0 { tn.len().to_f64() } else { 1.0 })
+        avg_d = avg_d + (if td.len() > 0 { td.len().to_f64() } else { 1.0 })
+        avg_h = avg_h + (if th.len() > 0 { th.len().to_f64() } else { 1.0 })
+        avg_b = avg_b + (if tb.len() > 0 { tb.len().to_f64() } else { 1.0 })
+        f_name.push(move tn); f_desc.push(move td); f_head.push(move th); f_body.push(move tb)
+        vecs.push(embed_ngrams(std.text.concat(d.name, std.text.concat(" ", std.text.concat(std.text.replace(d.name, "-", " "), std.text.concat(" ", std.text.concat(d.description, std.text.concat(" ", d.headings))))))))
+        i = i + 1
+    }
+    let denom = if n_docs > 0 { n_docs.to_f64() } else { 1.0 }
+    avg_n = avg_n / denom; avg_d = avg_d / denom; avg_h = avg_h / denom; avg_b = avg_b / denom
+    let results: Vec<RoutingResult> = Vec.new(); let correct = 0u64; let wrong = 0u64; let skipped = 0u64; let ci = 0u64
+    while ci < corpus.len() {
+        let item = corpus[ci]
+        if !has_tok(names, item.expected) {
+            skipped = skipped + 1
+            results.push(RoutingResult { expected: item.expected.clone(), predicted: "", hit: false, skipped: true, score: 0.0, prompt: item.prompt.clone() })
+            ci = ci + 1; continue
+        }
+        let qtoks = tokenize(item.prompt); let qvec = embed_ngrams(item.prompt)
+        let bm_scores: Vec<f64> = Vec.new(); let vec_scores: Vec<f64> = Vec.new(); let di = 0u64
+        while di < n_docs {
+            let sc = 0.0; let qi = 0u64
+            while qi < qtoks.len() {
+                let term = qtoks[qi]; let df: f64 = 0.0; let k = 0u64
+                while k < n_docs {
+                    if has_tok(f_name[k], term) || has_tok(f_desc[k], term) || has_tok(f_head[k], term) || has_tok(f_body[k], term) { df = df + 1.0f64 }
+                    k = k + 1
+                }
+                if df > 0.0f64 {
+                    let idf = std.f64.ln(1.0 + (n_docs.to_f64() - df + 0.5) / (df + 0.5))
+                    let tf_n = bm25_tf(f_name[di], term, 3.0, avg_n) + bm25_tf(f_desc[di], term, 2.2, avg_d)
+                        + bm25_tf(f_head[di], term, 1.4, avg_h) + bm25_tf(f_body[di], term, 0.7, avg_b)
+                    if tf_n > 0.0 { sc = sc + idf * ((tf_n * (BM25_K1 + 1.0)) / (tf_n + BM25_K1)) }
+                }
+                qi = qi + 1
+            }
+            bm_scores.push(sc); vec_scores.push(cosine_sim(qvec, vecs[di])); di = di + 1
+        }
+        let r_bm = rank_scores(names, bm_scores); let r_vec = rank_scores(names, vec_scores)
+        let best_name = ""; let best_rrf = -1.0; di = 0
+        while di < n_docs {
+            let rrf = (1.0 / (RRF_K + r_bm[di].to_f64())) + (1.0 / (RRF_K + r_vec[di].to_f64()))
+            if rrf > best_rrf || (rrf == best_rrf && std.text.cmp(names[di], best_name) == .Less) { best_rrf = rrf; best_name = names[di].clone() }
+            di = di + 1
+        }
+        let hit = best_name == item.expected
+        if hit { correct = correct + 1 } else { wrong = wrong + 1 }
+        results.push(RoutingResult { expected: item.expected.clone(), predicted: best_name, hit: hit, skipped: false, score: best_rrf, prompt: item.prompt.clone() })
+        ci = ci + 1
+    }
+    let eval_n = correct + wrong
+    let top1 = if eval_n > 0 { correct.to_f64() / eval_n.to_f64() } else { 0.0 }
+    RoutingReport { ok: eval_n > 0 && wrong == 0 && top1 >= min_top1, skills_indexed: n_docs, evaluated: eval_n, skipped: skipped, correct: correct, wrong_loads: wrong, top1: top1, results: results }
+}

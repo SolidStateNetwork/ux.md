@@ -1,0 +1,214 @@
+namespace ux
+
+// Blood-native repository UX context scanner and route discoverer.
+
+pub struct ExtractResult {
+    pub project: str,
+    pub root_dir: str,
+    pub framework: str,
+    pub platform_profile: str,
+    pub inferred_archetype: str,
+    pub has_design_md: bool,
+    pub token_source: str,
+    pub mobile_max: u64,
+    pub tablet_max: u64,
+    pub desktop_min: u64,
+    pub discovered_routes: Vec<str>,
+}
+
+priv fn quoted_after(src: str, marker: str, require_slash: bool) -> Option<str> {
+    match find_sub(src, marker) {
+        .None => .None,
+        .Some(idx) => {
+            let rest: str = ux_core.slice_str(src, idx + marker.len(), src.len())
+            match find_sub(rest, "\"") {
+                .None => .None,
+                .Some(s) => {
+                    let after: str = ux_core.slice_str(rest, s + 1, rest.len())
+                    match find_sub(after, "\"") {
+                        .None => .None,
+                        .Some(e) => {
+                            let val: str = ux_core.slice_str(after, 0, e)
+                            if !require_slash || (val.len() > 0 && val.byte(0) == '/') {
+                                .Some(val)
+                            } else { .None }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn detect_stack(manifest_text: str) -> (str, str) {
+    let lc: str = ux_core.to_ascii_lower(manifest_text)
+    if std.text.contains(lc, "ui.web") { return ("web-app", "blood-ui-web") }
+    if std.text.contains(lc, "\"ui.app\"") || std.text.contains(lc, "name: \"ui\"")
+        || std.text.contains(lc, "name: \"ui.") {
+        return ("desktop-app", "blood-ui-native")
+    }
+    if std.text.contains(lc, "\"tui\"") || std.text.contains(lc, "\"terminal\"") {
+        return ("terminal-tui", "blood-tui")
+    }
+    ("web-app", "blood-ui-web")
+}
+
+priv fn infer_archetype(context: str) -> str {
+    let lc: str = ux_core.to_ascii_lower(context)
+    if std.text.contains(lc, "chat") || std.text.contains(lc, "llm")
+        || std.text.contains(lc, "artifact") || std.text.contains(lc, "assistant")
+        || std.text.contains(lc, "streaming") || std.text.contains(lc, "canvas") {
+        return "ai-chat-canvas"
+    }
+    if std.text.contains(lc, "cart") || std.text.contains(lc, "checkout")
+        || std.text.contains(lc, "storefront") || std.text.contains(lc, "catalog")
+        || std.text.contains(lc, "ecommerce") {
+        return "ecommerce-storefront"
+    }
+    if std.text.contains(lc, "telemetry") || std.text.contains(lc, "analytics")
+        || std.text.contains(lc, "metrics") || std.text.contains(lc, "observability")
+        || std.text.contains(lc, "kpi") {
+        return "analytics-dashboard"
+    }
+    if std.text.contains(lc, "deploy") || std.text.contains(lc, "database")
+        || std.text.contains(lc, "sql") || std.text.contains(lc, "webhook")
+        || std.text.contains(lc, "workbench") || std.text.contains(lc, "cli") {
+        return "developer-tool"
+    }
+    "b2b-saas-workspace"
+}
+
+pub fn discover_routes_in_text(src: str, mut routes: Vec<str>) {
+    let lines: Vec<str> = ux_core.split_lines_lf(src)
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = std.text.trim(ux_core.str_at(lines, i))
+        if std.text.contains(line, "ROUTE") && std.text.contains(line, "=") {
+            match quoted_after(line, "=", true) {
+                .Some(r) => ux_core.vec_push_unique(mut routes, r),
+                .None => {},
+            }
+        }
+        if std.text.contains(line, "@http.get") {
+            match quoted_after(line, "path:", true) {
+                .Some(r) => ux_core.vec_push_unique(mut routes, r),
+                .None => {},
+            }
+        }
+        i = i + 1
+    }
+}
+
+pub fn file_based_route(root_dir: str, full_path: str) -> Option<str> {
+    let rel: str = strip_prefix_dir(root_dir, full_path)
+    let prefix: str = if std.text.starts_with(rel, "src/views/") { "src/views/" }
+        else if std.text.starts_with(rel, "src/routes/") { "src/routes/" }
+        else if std.text.starts_with(rel, "views/") { "views/" }
+        else if std.text.starts_with(rel, "routes/") { "routes/" }
+        else { return .None }
+    let sub: str = ux_core.slice_str(rel, prefix.len(), rel.len())
+    if !std.text.ends_with(sub, ".blood") { return .None }
+    let stem: str = ux_core.slice_str(sub, 0, sub.len() - 6)
+    if stem == "index" || stem == "mod" || stem == "init" { return .Some("/") }
+    if std.text.ends_with(stem, "/index") {
+        let trimmed: str = ux_core.slice_str(stem, 0, stem.len() - 6)
+        return .Some("/${trimmed}")
+    }
+    .Some("/${stem}")
+}
+
+pub fn discover_blood_routes(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let routes: Vec<str> = Vec.new()
+    let files: Vec<str> = list_blood_files(dir, true)
+    let i: u64 = 0
+    while i < files.len() {
+        let f: str = ux_core.str_at(files, i)
+        match read_text_opt(f) {
+            .Some(content) => discover_routes_in_text(content, mut routes),
+            .None => {},
+        }
+        match file_based_route(dir, f) {
+            .Some(r) => ux_core.vec_push_unique(mut routes, r),
+            .None => {},
+        }
+        i = i + 1
+    }
+    routes
+}
+
+pub fn extract_dir(dir: str) -> ExtractResult needs { std.sys.Fs } {
+    let target: str = if dir.len() == 0 { "." } else { dir }
+    let ws_text: str = read_text_opt(join_path(target, "workspace.blood")).unwrap_or("")
+    let pkg_text: str = read_text_opt(join_path(target, "package.blood")).unwrap_or("")
+    let readme: str = read_text_opt(join_path(target, "README.md")).unwrap_or("")
+    let agents: str = read_text_opt(join_path(target, "AGENTS.md")).unwrap_or("")
+    let design: str = read_text_opt(join_path(target, "DESIGN.md")).unwrap_or("")
+    let (profile, fw) = detect_stack("${ws_text}\n${pkg_text}")
+    let project: str = match quoted_after(pkg_text, "name:", false) {
+        .Some(n) => n,
+        .None => match quoted_after(ws_text, "name:", false) {
+            .Some(n) => n,
+            .None => base_name(target),
+        },
+    }
+    let rm: str = ux_core.slice_str(readme, 0, 1000)
+    let ag: str = ux_core.slice_str(agents, 0, 1000)
+    let has_design: bool = design.len() > 0
+    let mobile_max: u64 = if has_design && std.text.contains(design, "640px")
+        && !std.text.contains(design, "768px") { 639 } else { 767 }
+    ExtractResult {
+        project: project.clone(),
+        root_dir: target.clone(),
+        framework: fw,
+        platform_profile: profile,
+        inferred_archetype: infer_archetype("${project} ${rm} ${ag}"),
+        has_design_md: has_design,
+        token_source: if has_design { "DESIGN.md" } else { "standalone" },
+        mobile_max,
+        tablet_max: 1023,
+        desktop_min: 1280,
+        discovered_routes: discover_blood_routes(target),
+    }
+}
+
+pub fn format_extract_json(res: view ExtractResult) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"project\": ${json_str_field(res.project)},\n")
+    out.push_str("  \"root_dir\": ${json_str_field(res.root_dir)},\n")
+    out.push_str("  \"framework\": ${json_str_field(res.framework)},\n")
+    out.push_str("  \"platform_profile\": ${json_str_field(res.platform_profile)},\n")
+    out.push_str("  \"inferred_archetype\": ${json_str_field(res.inferred_archetype)},\n")
+    let hd: str = if res.has_design_md { "true" } else { "false" }
+    out.push_str("  \"has_design_md\": ${hd},\n")
+    out.push_str("  \"token_source\": ${json_str_field(res.token_source)},\n")
+    let mm: str = ux_core.u64_to_str(res.mobile_max)
+    let tm: str = ux_core.u64_to_str(res.tablet_max)
+    let dm: str = ux_core.u64_to_str(res.desktop_min)
+    out.push_str("  \"breakpoints\": {\"mobile_max\": ${mm}, \"tablet_max\": ${tm}, \"desktop_min\": ${dm}},\n")
+    out.push_str("  \"discovered_routes\": [")
+    let i: u64 = 0
+    while i < res.discovered_routes.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(json_str_field(ux_core.str_at(res.discovered_routes, i)))
+        i = i + 1
+    }
+    out.push_str("]\n}")
+    out.into_str_lossy()
+}
+
+pub fn extract_to_json(dir: str) -> str needs { std.sys.Fs } { format_extract_json(extract_dir(dir)) }
+
+pub fn run_extract_cli(args: view Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vflags: Vec<str> = Vec.new()
+    vflags.push("--output")
+    let pos: Vec<str> = positional_args(args, vflags)
+    let dir: str = if pos.len() > 0 { ux_core.str_at(pos, 0) } else { "." }
+    let json: str = extract_to_json(dir)
+    match flag_value(args, "--output") {
+        .Some(out_path) => match write_text_file(out_path, "${json}\n") {
+            .Some(err) => { println_err("ERROR: ${err}"); 1 },
+            .None => { println_out("Extracted UX context to: ${out_path}"); 0 },
+        },
+        .None => { println_out(json); 0 },
+    }
+}

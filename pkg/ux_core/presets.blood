@@ -1,0 +1,78 @@
+namespace ux_core
+
+// Valid UX.md v1.0 archetypes and named product presets.
+
+pub struct PresetInfo {
+    pub name: str,
+    pub archetype: str,
+    pub default_project: str,
+}
+
+pub fn valid_archetypes() -> Vec<str> {
+    let xs: Vec<str> = Vec.new()
+    xs.push("b2b-saas-workspace")
+    xs.push("ai-chat-canvas")
+    xs.push("analytics-dashboard")
+    xs.push("ecommerce-storefront")
+    xs.push("developer-tool")
+    xs
+}
+
+pub fn is_valid_archetype(name: str) -> bool {
+    let xs: Vec<str> = valid_archetypes()
+    vec_contains_str(xs, name)
+}
+
+pub fn all_presets() -> Vec<PresetInfo> {
+    let ps: Vec<PresetInfo> = Vec.new()
+    ps.push(PresetInfo { name: "linear", archetype: "b2b-saas-workspace", default_project: "Linear-Style Issue Workspace" })
+    ps.push(PresetInfo { name: "chatgpt-canvas", archetype: "ai-chat-canvas", default_project: "AI Chat & Artifact Canvas" })
+    ps.push(PresetInfo { name: "claude-artifacts", archetype: "ai-chat-canvas", default_project: "Conversational Artifact Studio" })
+    ps.push(PresetInfo { name: "stripe-dashboard", archetype: "analytics-dashboard", default_project: "Financial & Telemetry Dashboard" })
+    ps.push(PresetInfo { name: "datadog", archetype: "analytics-dashboard", default_project: "Observability & Metrics Console" })
+    ps.push(PresetInfo { name: "shopify-storefront", archetype: "ecommerce-storefront", default_project: "Direct-to-Consumer Storefront" })
+    ps.push(PresetInfo { name: "supabase-studio", archetype: "developer-tool", default_project: "Database & Cloud Workbench" })
+    ps.push(PresetInfo { name: "vercel-console", archetype: "developer-tool", default_project: "Deployment & Edge Console" })
+    ps
+}
+
+pub fn lookup_preset(name: str) -> Option<PresetInfo> {
+    let key: str = to_ascii_lower(std.text.trim(name))
+    let ps: Vec<PresetInfo> = all_presets()
+    let i: u64 = 0
+    while i < ps.len() {
+        match ps.get_view(i) {
+            .Some(p) => {
+                if p.name == key {
+                    return .Some(PresetInfo { name: p.name.clone(), archetype: p.archetype.clone(), default_project: p.default_project.clone() })
+                }
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn list_presets_text() -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("Available UX.md v1.0 presets:\n")
+    let ps: Vec<PresetInfo> = all_presets()
+    let i: u64 = 0
+    while i < ps.len() {
+        match ps.get_view(i) {
+            .Some(p) => {
+                out.push_str("  - ")
+                out.push_str(p.name)
+                out.push_str(" (archetype: ")
+                out.push_str(p.archetype)
+                out.push_str(") - ")
+                out.push_str(p.default_project)
+                out.push_str("\n")
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    out.into_str_lossy()
+}

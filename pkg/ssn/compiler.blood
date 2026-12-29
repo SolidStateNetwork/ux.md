@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Compiled harness projection result.
+pub struct CompileReport {
+    pub compiled_agents: Vec<str>,
+    pub compiled_stacks: Vec<str>,
+    pub harnesses: Vec<str>,
+    pub roles: Vec<str>,
+    pub managed_files: Vec<str>,
+    pub skipped_user_files: Vec<str>,
+}
+
+priv struct PlannedFile {
+    pub rel_path: str,
+    pub content: str,
+}
+
+priv struct MdEntry {
+    pub stem: str,
+    pub name: str,
+    pub description: str,
+    pub tools: Vec<str>,
+    pub paths: Vec<str>,
+    pub body: str,
+}
+
+/// Returns the 6 supported AI coding harnesses.
+pub fn supported_harnesses() -> Vec<str> { ["claude", "codex", "opencode", "antigravity", "cursor", "copilot"] }
+
+/// Normalizes a comma-separated harness selector.
+pub fn normalize_harnesses(spec: str) -> Result<Vec<str>, str> {
+    let all = supported_harnesses()
+    let clean = std.text.ascii_lower_str(std.text.trim(spec))
+    if clean == "" || clean == "all" || clean == "*" { return .Ok(all) }
+    let parts = std.text.split(clean, ",")
+    let chosen: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < parts.len() {
+        let t = std.text.trim(parts[i])
+        if t == "" { i = i + 1u64; continue }
+        if t == "all" || t == "*" { return .Ok(all) }
+        if !vec_has_str(all, t) { return .Err(std.text.concat("Unsupported harness: ", t)) }
+        if !vec_has_str(chosen, t) { chosen.push(t.clone()) }
+        i = i + 1u64
+    }
+    if chosen.len() == 0u64 { return .Ok(all) }
+    .Ok(chosen)
+}
+
+/// Translates `invocation: user` frontmatter into Claude's `disable-model-invocation: true`.
+pub fn project_claude_skill_markdown(raw_md: str) -> str {
+    let fm = ssn_core.parse_frontmatter_strict(raw_md)
+    let inv = std.text.ascii_lower_str(std.text.trim(ssn_core.fm_get(fm, "invocation") ?? "model"))
+    if !fm.ok || inv != "user" { return raw_md.clone() }
+    let lines = ssn_core.split_lines_lf(raw_md)
+    if lines.len() < 2u64 || lines[0] != "---" { return raw_md.clone() }
+    let out = std.text.Builder.new()
+    out.push_str("---\n")
+    let i = 1u64
+    while i < lines.len() {
+        if lines[i] == "---" { break }
+        let t = std.text.trim(lines[i])
+        if !std.text.starts_with(t, "invocation:") && !std.text.starts_with(t, "disable-model-invocation:") {
+            out.push_str(lines[i]); out.push_str("\n")
+        }
+        i = i + 1u64
+    }
+    out.push_str("disable-model-invocation: true\n---\n"); out.push_str(std.text.trim_start(fm.body)); out.finish()
+}
+
+priv fn parse_csv_or_arr(raw: str) -> Vec<str> {
+    let parts = std.text.split(std.text.replace(std.text.replace(raw, "[", ""), "]", ""), ",")
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < parts.len() {
+        let t = std.text.trim(std.text.replace(std.text.replace(parts[i], "\"", ""), "'", ""))
+        if t != "" { out.push(t) }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn json_q(s: str) -> str { ux_core.json_escape_str(s) }
+
+priv fn load_entries(root: str, sub: str, only_ssn_prefix: bool, stacks: Vec<str>) -> Result<Vec<MdEntry>, str> needs { std.sys.Fs } {
+    let dir = join_path(root, std.text.concat(".agents/", sub))
+    let out: Vec<MdEntry> = Vec.new()
+    if !is_real_dir(dir) { return .Ok(out) }
+    let files = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return .Ok(out) } }
+    let i = 0u64
+    while i < files.len() {
+        let f = files[i].name.clone()
+        if std.text.ends_with(f, ".md") {
+            let stem = ssn_core.slice_bytes(f, 0u64, f.len() - 3u64)
+            let keep = if only_ssn_prefix { std.text.starts_with(f, "ssn-") } else { vec_has_str(stacks, stem) }
+            if keep {
+                let rel = std.text.concat(".agents/", std.text.concat(sub, std.text.concat("/", f)))
+                let raw = match read_text_safe(join_path(root, rel), 262144u64) { .Some(s) => s, .None => { i = i + 1u64; continue } }
+                let fm = ssn_core.parse_frontmatter_strict(raw)
+                if !fm.ok { return .Err(std.text.concat("Invalid frontmatter in ", rel)) }
+                out.push(MdEntry { stem: stem.clone(), name: ssn_core.fm_get(fm, "name") ?? stem, description: ssn_core.fm_get(fm, "description") ?? "", tools: parse_csv_or_arr(ssn_core.fm_get(fm, "tools") ?? ""), paths: parse_csv_or_arr(ssn_core.fm_get(fm, "paths") ?? ""), body: std.text.trim(fm.body) })
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn map_claude_tools(tools: Vec<str>) -> str {
+    let mapped: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < tools.len() {
+        let t = tools[i]
+        if t == "read" && !vec_has_str(mapped, "Read") { mapped.push("Read") }
+        if t == "search" { if !vec_has_str(mapped, "Grep") { mapped.push("Grep") }; if !vec_has_str(mapped, "Glob") { mapped.push("Glob") } }
+        if t == "edit" { if !vec_has_str(mapped, "Edit") { mapped.push("Edit") }; if !vec_has_str(mapped, "Write") { mapped.push("Write") } }
+        if (t == "shell" || t == "shell_readonly") && !vec_has_str(mapped, "Bash") { mapped.push("Bash") }
+        i = i + 1u64
+    }
+    std.text.join(mapped, ", ")
+}
+
+priv fn render_claude_settings_json() -> str {
+    "{\n  \"hooks\": {\n    \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"blood run --read-only-store ssn.hooks.lifecycle.main -- --event=SessionStart --harness=claude\"}]}],\n    \"PreToolUse\": [{\"matcher\": \"Bash|Write|Edit|MultiEdit\", \"hooks\": [{\"type\": \"command\", \"command\": \"blood run --read-only-store ssn.hooks.pre_tool.main -- --harness=claude\"}]}],\n    \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"blood run --read-only-store ssn.hooks.lifecycle.main -- --event=Stop --harness=claude\"}]}]\n  }\n}\n"
+}
+
+priv fn plan_projections(harnesses: Vec<str>, agents: Vec<MdEntry>, packs: Vec<MdEntry>) -> Vec<PlannedFile> {
+    let planned: Vec<PlannedFile> = Vec.new()
+    let has_c = vec_has_str(harnesses, "claude")
+    let has_x = vec_has_str(harnesses, "codex")
+    let has_o = vec_has_str(harnesses, "opencode")
+    let has_a = vec_has_str(harnesses, "antigravity")
+    let has_u = vec_has_str(harnesses, "cursor")
+    let has_p = vec_has_str(harnesses, "copilot")
+
+    let i = 0u64
+    while i < agents.len() {
+        let a = agents[i]
+        let can_edit = vec_has_str(a.tools, "edit")
+        let can_sh = vec_has_str(a.tools, "shell") || vec_has_str(a.tools, "shell_readonly")
+        if has_c {
+            let tm = map_claude_tools(a.tools)
+            let tl = if tm != "" { std.text.concat("\ntools: ", tm) } else { "" }
+            planned.push(PlannedFile { rel_path: std.text.concat(".claude/agents/", std.text.concat(a.name, ".md")), content: std.text.concat("---\nname: ", std.text.concat(a.name, std.text.concat("\ndescription: ", std.text.concat(json_q(a.description), std.text.concat(tl, std.text.concat("\n---\n\n", std.text.concat(a.body, "\n"))))))) })
+        }
+        if has_x {
+            let mode = if can_edit || can_sh { "workspace-write" } else { "read-only" }
+            let esc = std.text.replace(std.text.replace(a.body, "\\", "\\\\"), "\"\"\"", "\\\"\\\"\\\"")
+            planned.push(PlannedFile { rel_path: std.text.concat(".codex/agents/", std.text.concat(a.name, ".toml")), content: std.text.concat("sandbox_mode = ", std.text.concat(json_q(mode), std.text.concat("\n\ndeveloper_instructions = \"\"\"\n", std.text.concat(esc, "\n\"\"\"\n")))) })
+        }
+        if has_o {
+            let ep = if can_edit { "allow" } else { "deny" }
+            let bp = if can_sh { "ask" } else { "deny" }
+            planned.push(PlannedFile { rel_path: std.text.concat(".opencode/agents/", std.text.concat(a.name, ".md")), content: std.text.concat("---\ndescription: ", std.text.concat(json_q(a.description), std.text.concat("\nmode: subagent\npermission:\n  edit: ", std.text.concat(ep, std.text.concat("\n  bash: ", std.text.concat(bp, std.text.concat("\n---\n\n", std.text.concat(a.body, "\n")))))))) })
+        }
+        if has_u {
+            let ro = if !can_edit && !can_sh { "true" } else { "false" }
+            planned.push(PlannedFile { rel_path: std.text.concat(".cursor/agents/", std.text.concat(a.name, ".md")), content: std.text.concat("---\nname: ", std.text.concat(a.name, std.text.concat("\ndescription: ", std.text.concat(json_q(a.description), std.text.concat("\nreadonly: ", std.text.concat(ro, std.text.concat("\n---\n\n", std.text.concat(a.body, "\n")))))))) })
+        }
+        if has_p {
+            planned.push(PlannedFile { rel_path: std.text.concat(".github/agents/", std.text.concat(a.name, ".md")), content: std.text.concat("---\nname: ", std.text.concat(a.name, std.text.concat("\ndescription: ", std.text.concat(json_q(a.description), std.text.concat("\n---\n\n", std.text.concat(a.body, "\n")))))) })
+        }
+        i = i + 1u64
+    }
+    if has_x && agents.len() > 0u64 {
+        let b = std.text.Builder.new()
+        b.push_str("[features]\nmulti_agent = true\n\n[agents]\nmax_threads = 6\nmax_depth = 1\n")
+        let k = 0u64
+        while k < agents.len() {
+            let a = agents[k]
+            let key = std.text.replace(a.name, "-", "_")
+            b.push_str("\n[agents."); b.push_str(key); b.push_str("]\ndescription = "); b.push_str(json_q(a.description))
+            b.push_str("\nconfig_file = "); b.push_str(json_q(std.text.concat("agents/", std.text.concat(a.name, ".toml")))); b.push_str("\n")
+            k = k + 1u64
+        }
+        planned.push(PlannedFile { rel_path: ".codex/config.toml", content: b.finish() })
+    }
+    let pi = 0u64
+    while pi < packs.len() {
+        let p = packs[pi]
+        let globs = std.text.Builder.new()
+        let gi = 0u64
+        while gi < p.paths.len() { globs.push_str("  - "); globs.push_str(json_q(p.paths[gi])); globs.push_str("\n"); gi = gi + 1u64 }
+        let gl = globs.finish()
+        if has_c { planned.push(PlannedFile { rel_path: std.text.concat(".claude/rules/stack-", std.text.concat(p.stem, ".md")), content: std.text.concat("---\npaths:\n", std.text.concat(gl, std.text.concat("---\n\n", std.text.concat(p.body, "\n")))) }) }
+        if has_a { planned.push(PlannedFile { rel_path: std.text.concat(".agents/rules/stack-", std.text.concat(p.stem, ".md")), content: std.text.concat("---\ndescription: ", std.text.concat(json_q(p.description), std.text.concat("\ntrigger: glob\nglobs:\n", std.text.concat(gl, std.text.concat("---\n\n", std.text.concat(p.body, "\n")))))) }) }
+        if has_u { planned.push(PlannedFile { rel_path: std.text.concat(".cursor/rules/stack-", std.text.concat(p.stem, ".mdc")), content: std.text.concat("---\ndescription: ", std.text.concat(json_q(p.description), std.text.concat("\nalwaysApply: false\n---\n\n", std.text.concat(p.body, "\n")))) }) }
+        if has_p { planned.push(PlannedFile { rel_path: std.text.concat(".github/instructions/stack-", std.text.concat(p.stem, ".instructions.md")), content: std.text.concat("---\napplyTo: ", std.text.concat(json_q(std.text.join(p.paths, ",")), std.text.concat("\n---\n\n", std.text.concat(p.body, "\n")))) }) }
+        pi = pi + 1u64
+    }
+    if has_o { planned.push(PlannedFile { rel_path: ".opencode/plugins/ssn-hooks.json", content: "{\"preToolUse\":\"blood run --read-only-store ssn.hooks.pre_tool.main -- --harness=claude\"}\n" }) }
+    if has_c { planned.push(PlannedFile { rel_path: ".claude/settings.json", content: render_claude_settings_json() }) }
+    planned
+}
+
+/// Compiles SSN subagents and Blood stack packs across all requested harnesses.
+pub fn compile_harnesses(root: str, harnesses_csv: str, stacks_csv: str, roles: Vec<str>, force: bool) -> Result<CompileReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    let harnesses = normalize_harnesses(harnesses_csv)?
+    let stacks = normalize_stacks(root, stacks_csv)?
+    let prev_state = read_install_state(root)?
+    let prev_files = match prev_state { .Some(s) => s.files, .None => Vec.new() }
+    let agents = load_entries(root, "agents", true, stacks)?
+    let packs = load_entries(root, "stacks", false, stacks)?
+    let planned = plan_projections(harnesses, agents, packs)
+    let receipt_files: Vec<ManagedFileEntry> = Vec.new()
+    let managed: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < planned.len() {
+        let item = planned[i]
+        let res = write_managed_file(root, item.rel_path, item.content, prev_files, force, "managed")?
+        if res.skipped { skipped.push(res.path) }
+        else { receipt_files.push(ManagedFileEntry { path: res.path.clone(), digest: res.digest, ownership: res.ownership }); managed.push(res.path) }
+        i = i + 1u64
+    }
+    let state = InstallState { schema_version: INSTALL_STATE_SCHEMA, updated_at: now_iso(), harnesses: harnesses.clone(), stacks: stacks.clone(), roles: roles.clone(), files: receipt_files }
+    let _w = write_install_state(root, state)?
+    let agent_names: Vec<str> = Vec.new()
+    let ai = 0u64
+    while ai < agents.len() { agent_names.push(agents[ai].name.clone()); ai = ai + 1u64 }
+    .Ok(CompileReport { compiled_agents: agent_names, compiled_stacks: stacks, harnesses: harnesses, roles: roles.clone(), managed_files: managed, skipped_user_files: skipped })
+}

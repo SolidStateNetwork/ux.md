@@ -1,0 +1,162 @@
+namespace ux
+
+// UX.md validation runner, report formatting, and exit-code computation.
+
+pub struct ValidateReport {
+    pub file: str,
+    pub findings: Vec<ux_core.Finding>,
+    pub errors: u64,
+    pub warnings: u64,
+    pub infos: u64,
+    pub valid: bool,
+}
+
+priv fn count_severity(findings: view Vec<ux_core.Finding>, target: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < findings.len() {
+        match findings.get_view(i) {
+            .Some(f) => {
+                let code: u64 = match f.severity { .Error => 0, .Warning => 1, .Info => 2 }
+                if code == target { n = n + 1 }
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    n
+}
+
+pub fn validate_file(
+    file_path: str,
+    check_code: bool,
+    source_dir: Option<str>,
+    strict: bool,
+) -> ValidateReport needs { std.sys.Fs } {
+    let raw: str = match read_text_opt(file_path) {
+        .Some(s) => s,
+        .None => {
+            let fs_err: Vec<ux_core.Finding> = Vec.new()
+            fs_err.push(ux_core.Finding {
+                rule: "file-not-found",
+                severity: .Error,
+                section: .None,
+                message: "UX specification file not found: ${file_path}",
+            })
+            return ValidateReport {
+                file: file_path.clone(),
+                findings: fs_err,
+                errors: 1,
+                warnings: 0,
+                infos: 0,
+                valid: false,
+            }
+        },
+    }
+    let spec_dir: str = parent_dir(file_path)
+    let has_design: bool = file_exists(join_path(spec_dir, "DESIGN.md"))
+    let doc: ux_core.DocValidation = ux_core.validate_document(raw, has_design)
+    let findings: Vec<ux_core.Finding> = doc.findings
+    if check_code {
+        let sdir: str = match source_dir { .Some(d) => d, .None => spec_dir }
+        check_code_contract(sdir, doc.documented_routes, doc.config, mut findings)
+    }
+    let errors: u64 = count_severity(findings, 0)
+    let warnings: u64 = count_severity(findings, 1)
+    let infos: u64 = count_severity(findings, 2)
+    let valid: bool = errors == 0 && (!strict || warnings == 0)
+    ValidateReport { file: file_path.clone(), findings, errors, warnings, infos, valid }
+}
+
+pub fn format_validate_json(r: view ValidateReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"file\": ${json_str_field(r.file)},\n  \"findings\": [")
+    if r.findings.len() > 0 { out.push_byte('\n') }
+    let i: u64 = 0
+    while i < r.findings.len() {
+        match r.findings.get_view(i) {
+            .Some(f) => {
+                let r_s: str = json_str_field(f.rule)
+                let sev_s: str = json_str_field(ux_core.severity_name(f.severity))
+                let sec_s: str = json_opt_str(f.section)
+                let msg_s: str = json_str_field(f.message)
+                out.push_str("    {\"rule\": ${r_s}, \"severity\": ${sev_s}, \"section\": ${sec_s}, \"message\": ${msg_s}}")
+                if i + 1 < r.findings.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    if r.findings.len() > 0 { out.push_str("  ") }
+    let es: str = ux_core.u64_to_str(r.errors)
+    let ws: str = ux_core.u64_to_str(r.warnings)
+    let inf: str = ux_core.u64_to_str(r.infos)
+    let vs: str = if r.valid { "true" } else { "false" }
+    out.push_str("],\n  \"summary\": {\"errors\": ${es}, \"warnings\": ${ws}, \"infos\": ${inf}},\n")
+    out.push_str("  \"valid\": ${vs}\n}")
+    out.into_str_lossy()
+}
+
+pub fn format_validate_text(r: view ValidateReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < r.findings.len() {
+        match r.findings.get_view(i) {
+            .Some(f) => {
+                let sev: str = ux_core.to_ascii_lower(ux_core.severity_name(f.severity))
+                let tag: str = if sev == "error" { "ERROR" } else if sev == "warning" { "WARN" } else { "INFO" }
+                out.push_str("${tag} [${f.rule}] ")
+                match f.section {
+                    .Some(sec) => out.push_str("(${sec}) "),
+                    .None => {},
+                }
+                out.push_str("${f.message}\n")
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    let es: str = ux_core.u64_to_str(r.errors)
+    let ws: str = ux_core.u64_to_str(r.warnings)
+    let inf: str = ux_core.u64_to_str(r.infos)
+    let prefix: str = if r.valid { "PASS" } else { "FAIL" }
+    out.push_str("${prefix}: ${r.file} (${es} error(s), ${ws} warning(s), ${inf} info(s))")
+    out.into_str_lossy()
+}
+
+pub fn parse_check_code_dir(args: view Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if ux_core.str_at(args, i) == "--check-code" && i + 1 < args.len() {
+            let next: str = ux_core.str_at(args, i + 1)
+            if !(next.len() >= 1 && next.byte(0) == '-') { return .Some(next) }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn run_validate_cli(args: view Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let strict: bool = has_flag(args, "--strict")
+    let as_json: bool = has_flag(args, "--json")
+    let check_code: bool = has_flag(args, "--check-code")
+    let code_dir: Option<str> = parse_check_code_dir(args)
+    let vflags: Vec<str> = Vec.new()
+    match code_dir { .Some(_) => vflags.push("--check-code"), .None => {} }
+    let pos: Vec<str> = positional_args(args, vflags)
+    let file_path: str = if pos.len() > 0 { ux_core.str_at(pos, 0) } else { "UX.md" }
+    let report: ValidateReport = validate_file(file_path, check_code, code_dir, strict)
+    if as_json { println_out(format_validate_json(report)) } else { println_out(format_validate_text(report)) }
+    if report.valid { 0 } else { 1 }
+}
+
+namespace ux.validate
+
+/// Standalone validator entrypoint (`ux.validate.main`).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        ux.run_validate_cli(args)
+    }
+}

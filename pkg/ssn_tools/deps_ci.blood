@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.deps_ci
+
+/// Single dependency or CI workflow security finding.
+pub struct AuditFinding {
+    pub severity: str,
+    pub rule: str,
+    pub file: str,
+    pub detail: str,
+}
+
+/// Aggregate dependency and CI workflow security audit report.
+pub struct DepsCiReport {
+    pub ok: bool,
+    pub errors: u64,
+    pub warnings: u64,
+    pub findings: Vec<AuditFinding>,
+}
+
+priv fn push_f(mut out: Vec<AuditFinding>, sev: str, rule: str, file: str, detail: str) {
+    out.push(AuditFinding { severity: sev.clone(), rule: rule.clone(), file: file.clone(), detail: detail.clone() })
+}
+
+priv fn extract_quoted_after(line: str, key: str) -> Option<str> {
+    match ssn_core.find_from_opt(line, key, 0) {
+        .None => .None,
+        .Some(idx) => match ssn_core.find_from_opt(line, "\"", idx + key.len()) {
+            .None => .None,
+            .Some(q1) => match ssn_core.find_from_opt(line, "\"", q1 + 1) {
+                .None => .None,
+                .Some(q2) => .Some(ssn_core.slice_bytes(line, q1 + 1, q2)),
+            },
+        },
+    }
+}
+
+/// Audits `workspace.blood` for an explicit `toolchain` pin.
+pub fn audit_workspace_text(text: str, mut findings: Vec<AuditFinding>) {
+    match extract_quoted_after(text, "toolchain:") {
+        .None => { push_f(mut findings, "error", "missing-toolchain-pin", "workspace.blood", "Missing toolchain version pin") }
+        .Some(v) => {
+            if std.text.trim(v) == "" {
+                push_f(mut findings, "error", "missing-toolchain-pin", "workspace.blood", "Empty toolchain version pin")
+            }
+        }
+    }
+}
+
+/// Audits a `package.blood` manifest for unpinned `.Git` deps and undocumented `allow_ffi: true`.
+pub fn audit_package_manifest(rel: str, text: str, mut findings: Vec<AuditFinding>) {
+    let lines = ssn_core.split_lines_lf(text)
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if std.text.starts_with(t, "//") { i = i + 1; continue }
+        if std.text.contains(t, ".Git") || std.text.contains(t, "git:") {
+            match extract_quoted_after(t, "rev:") {
+                .Some(rev) => {
+                    if !ssn_tools.is_hex40(rev) {
+                        push_f(mut findings, "error", "unpinned-git-dep", rel, "Git dependency rev is not a 40-hex SHA")
+                    }
+                }
+                .None => {
+                    push_f(mut findings, "error", "unpinned-git-dep", rel, "Git dependency missing 40-hex rev pin")
+                }
+            }
+        }
+        if std.text.contains(t, "allow_ffi: true") {
+            let documented = std.text.contains(t, "allow_callbacks:")
+                || (i > 0 && std.text.starts_with(std.text.trim(lines[i - 1]), "//"))
+            if !documented {
+                push_f(mut findings, "warning", "undocumented-ffi", rel, "allow_ffi: true lacks allow_callbacks list or justification comment")
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Audits `package.lock` entries for 40-hex commits and documented FFI allowances.
+pub fn audit_lock_text(text: str, mut findings: Vec<AuditFinding>) {
+    let lines = ssn_core.split_lines_lf(text)
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if std.text.starts_with(t, "commit:") {
+            match extract_quoted_after(t, "commit:") {
+                .Some(sha) => {
+                    if !ssn_tools.is_hex40(sha) {
+                        push_f(mut findings, "error", "unpinned-lock-commit", "package.lock", "Locked commit is not a 40-hex SHA")
+                    }
+                }
+                .None => { push_f(mut findings, "error", "unpinned-lock-commit", "package.lock", "Malformed commit entry") }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Audits a GitHub Actions workflow YAML file for SHA pinning, `persist-credentials`, and untrusted PR head checkout.
+pub fn audit_workflow_text(rel: str, text: str, mut findings: Vec<AuditFinding>) {
+    let lines = ssn_core.split_lines_lf(text)
+    let has_prt = std.text.contains(text, "pull_request_target") || std.text.contains(text, "workflow_run")
+    let has_write = std.text.contains(text, ": write") || std.text.contains(text, "write-all")
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if std.text.starts_with(t, "- ") { t = std.text.trim_start(ssn_core.slice_bytes(t, 2, t.len())) }
+        if std.text.starts_with(t, "uses:") {
+            let spec = ssn_tools.trim_quotes(std.text.trim(ssn_core.slice_bytes(t, 5, t.len())))
+            if !std.text.starts_with(spec, "./") && !std.text.starts_with(spec, "docker://") {
+                match (try std.text.split_once(spec, "@")) {
+                    .Err(_) => { push_f(mut findings, "error", "unpinned-action", rel, "Action missing @SHA pin: ${spec}") }
+                    .Ok(p) => {
+                        let ref_part = match (try std.text.split_once(p.after, " ")) { .Ok(q) => q.before, .Err(_) => p.after }
+                        if !ssn_tools.is_hex40(std.text.trim(ref_part)) {
+                            push_f(mut findings, "error", "unpinned-action", rel, "Action not pinned to 40-hex SHA: ${spec}")
+                        }
+                    }
+                }
+            }
+        }
+        if has_prt && (std.text.contains(t, "pull_request.head.sha")
+            || std.text.contains(t, "pull_request.head.ref")
+            || std.text.contains(t, "workflow_run.head_sha")
+            || std.text.contains(t, "workflow_run.head_branch")) {
+            push_f(mut findings, "error", "untrusted-pr-checkout", rel, "Untrusted PR head ref used under pull_request_target/workflow_run")
+        }
+        i = i + 1
+    }
+    if has_write && std.text.contains(text, "actions/checkout") && !std.text.contains(text, "persist-credentials: false") {
+        push_f(mut findings, "warning", "persist-credentials", rel, "Write job uses checkout without persist-credentials: false")
+    }
+}
+
+/// Runs dependency and CI workflow audit across `root`.
+pub fn audit_root(root: str) -> DepsCiReport needs { std.sys.Fs } {
+    let findings: Vec<AuditFinding> = Vec.new()
+    match ssn_tools.read_opt(ssn_core.posix_join_norm(root, "workspace.blood")) {
+        .Some(t) => { audit_workspace_text(t, mut findings) }
+        .None => {}
+    }
+    match ssn_tools.read_opt(ssn_core.posix_join_norm(root, "package.lock")) {
+        .Some(t) => { audit_lock_text(t, mut findings) }
+        .None => {}
+    }
+    let pkg_entries = ssn_tools.list_opt(ssn_core.posix_join_norm(root, "pkg"))
+    let i = 0u64
+    while i < pkg_entries.len() {
+        let rel = "pkg/${pkg_entries[i].name}/package.blood"
+        match ssn_tools.read_opt(ssn_core.posix_join_norm(root, rel)) {
+            .Some(t) => { audit_package_manifest(rel, t, mut findings) }
+            .None => {}
+        }
+        i = i + 1
+    }
+    let wf_entries = ssn_tools.list_opt(ssn_core.posix_join_norm(root, ".github/workflows"))
+    i = 0
+    while i < wf_entries.len() {
+        let name = wf_entries[i].name
+        if std.text.ends_with(name, ".yml") || std.text.ends_with(name, ".yaml") {
+            let rel = ".github/workflows/${name}"
+            match ssn_tools.read_opt(ssn_core.posix_join_norm(root, rel)) {
+                .Some(t) => { audit_workflow_text(rel, t, mut findings) }
+                .None => {}
+            }
+        }
+        i = i + 1
+    }
+    let errs = 0u64; let warns = 0u64; i = 0
+    while i < findings.len() {
+        if findings[i].severity == "error" { errs = errs + 1 } else { warns = warns + 1 }
+        i = i + 1
+    }
+    DepsCiReport { ok: errs == 0, errors: errs, warnings: warns, findings: findings }
+}
+
+/// Entrypoint for `ssn_tools.deps_ci.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    let root = match ssn_tools.flag_val(args, "--root") { .Some(r) => r, .None => "." }
+    let strict = ssn_tools.has_flag(args, "--strict")
+    let as_json = ssn_tools.has_flag(args, "--json")
+    let r = audit_root(root)
+    if as_json {
+        let b = std.text.Builder.new()
+        b.push_str("{\"ok\":"); b.push_str(if r.ok { "true" } else { "false" })
+        b.push_str(",\"errors\":"); b.push_u64(r.errors)
+        b.push_str(",\"warnings\":"); b.push_u64(r.warnings)
+        b.push_str(",\"findings\":[")
+        let i = 0u64
+        while i < r.findings.len() {
+            if i > 0 { b.push_str(",") }
+            let f = r.findings[i]
+            b.push_str("{\"severity\":"); b.push_str(ssn_tools.json_str(f.severity))
+            b.push_str(",\"rule\":"); b.push_str(ssn_tools.json_str(f.rule))
+            b.push_str(",\"file\":"); b.push_str(ssn_tools.json_str(f.file))
+            b.push_str(",\"detail\":"); b.push_str(ssn_tools.json_str(f.detail))
+            b.push_str("}")
+            i = i + 1
+        }
+        b.push_str("]}\n")
+        ssn_tools.write_stdout(b.finish())
+    } else {
+        ssn_tools.write_stdout("Deps/CI audit: errors=${r.errors} warnings=${r.warnings} findings=${r.findings.len()}\n")
+    }
+    if !r.ok || (strict && r.warnings > 0) { std.sys.Process.exit(1u8) }
+}

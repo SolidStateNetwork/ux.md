@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.routing
+
+priv fn extract_headings(body: str) -> str {
+    let lines = ssn_core.split_lines_lf(body)
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim_start(lines[i])
+        if std.text.starts_with(t, "#") {
+            let j = 0u64
+            while j < t.len() && std.text.byte(t, j) == 35u8 { j = j + 1 }
+            if j > 0 && j < t.len() && std.text.byte(t, j) == 32u8 {
+                if b.len() > 0 { b.push_str(" ") }
+                b.push_str(std.text.trim(ssn_core.slice_bytes(t, j + 1, t.len())))
+            }
+        }
+        i = i + 1
+    }
+    b.finish()
+}
+
+/// Converts a `SKILL.md` file into a `ssn_core.SkillDoc`.
+pub fn parse_skill_doc(fallback_name: str, raw: str) -> ssn_core.SkillDoc {
+    let fm = ssn_core.parse_frontmatter_strict(raw)
+    let name = match ssn_core.fm_get(fm, "name") {
+        .Some(n) => if n != "" { n } else { fallback_name },
+        .None => fallback_name,
+    }
+    let desc = match ssn_core.fm_get(fm, "description") {
+        .Some(d) => d,
+        .None => "",
+    }
+    let headings = extract_headings(fm.body)
+    ssn_core.SkillDoc { name: name, description: desc, headings: headings, body: fm.body }
+}
+
+/// Loads all `.agents/skills/ssn-*/SKILL.md` documents under `root`.
+pub fn load_skill_docs(root: str) -> Vec<ssn_core.SkillDoc> needs { std.sys.Fs } {
+    let docs: Vec<ssn_core.SkillDoc> = Vec.new()
+    let skills_dir = ssn_core.posix_join_norm(root, ".agents/skills")
+    let entries = ssn_tools.list_opt(skills_dir)
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if std.text.starts_with(e.name, "ssn-") {
+            let md_path = ssn_core.posix_join_norm(skills_dir, "${e.name}/SKILL.md")
+            match ssn_tools.read_opt(md_path) {
+                .Some(raw) => { docs.push(parse_skill_doc(e.name, raw)) }
+                .None => {}
+            }
+        }
+        i = i + 1
+    }
+    docs
+}
+
+priv fn format_ratio_2dp(v: f64) -> str {
+    let scaled = std.f64.round(v * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Formats a `RoutingReport` as JSON or single-line summary text.
+pub fn format_report(r: ssn_core.RoutingReport, as_json: bool) -> str {
+    let b = std.text.Builder.new()
+    if as_json {
+        b.push_str("{\"ok\":"); b.push_str(if r.ok { "true" } else { "false" })
+        b.push_str(",\"skills\":"); b.push_u64(r.skills_indexed)
+        b.push_str(",\"evaluated\":"); b.push_u64(r.evaluated)
+        b.push_str(",\"correct\":"); b.push_u64(r.correct)
+        b.push_str(",\"wrongLoads\":"); b.push_u64(r.wrong_loads)
+        b.push_str(",\"skipped\":"); b.push_u64(r.skipped)
+        b.push_str(",\"top1\":"); b.push_str(format_ratio_2dp(r.top1))
+        b.push_str(",\"results\":[")
+        let i = 0u64
+        while i < r.results.len() {
+            if i > 0 { b.push_str(",") }
+            let it = r.results[i]
+            b.push_str("{\"expected\":"); b.push_str(ssn_tools.json_str(it.expected))
+            b.push_str(",\"predicted\":"); b.push_str(ssn_tools.json_str(it.predicted))
+            b.push_str(",\"hit\":"); b.push_str(if it.hit { "true" } else { "false" })
+            b.push_str(",\"skipped\":"); b.push_str(if it.skipped { "true" } else { "false" })
+            b.push_str("}")
+            i = i + 1
+        }
+        b.push_str("]}\n")
+        return b.finish()
+    }
+    b.push_str("Routing eval: ")
+    b.push_u64(r.correct)
+    b.push_str("/")
+    b.push_u64(r.evaluated)
+    b.push_str(" top1=")
+    b.push_str(format_ratio_2dp(r.top1))
+    b.push_str(" wrongLoads=")
+    b.push_u64(r.wrong_loads)
+    b.push_str(" skipped=")
+    b.push_u64(r.skipped)
+    b.push_str(" skills=")
+    b.push_u64(r.skills_indexed)
+    b.push_str("\n")
+    b.finish()
+}
+
+priv fn parse_min_top1(args: Vec<str>) -> f64 {
+    match ssn_tools.flag_val(args, "--min-top1") {
+        .None => 1.0,
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            match (try std.text.split_once(trimmed, ".")) {
+                .Err(_) => {
+                    let n_opt: Option<u64> = try std.text.parse_u64(trimmed)
+                    match n_opt {
+                        .Some(n) => n.to_f64(),
+                        .None => 1.0,
+                    }
+                },
+                .Ok(p) => {
+                    let w_opt: Option<u64> = try std.text.parse_u64(p.before)
+                    let f_opt: Option<u64> = try std.text.parse_u64(p.after)
+                    let w = match w_opt { .Some(n) => n.to_f64(), .None => 0.0 }
+                    let f = match f_opt { .Some(n) => n.to_f64(), .None => 0.0 }
+                    let div: f64 = 1.0f64
+                    let k = 0u64
+                    while k < p.after.len() { div = div * 10.0f64; k = k + 1 }
+                    w + (f / div)
+                }
+            }
+        }
+    }
+}
+
+/// Entrypoint for `ssn_tools.routing.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    let root = match ssn_tools.flag_val(args, "--root") { .Some(r) => r, .None => "." }
+    let as_json = ssn_tools.has_flag(args, "--json")
+    let min_top1 = parse_min_top1(args)
+    let docs = load_skill_docs(root)
+    let report = ssn_core.evaluate_routing(docs, ssn_core.default_corpus(), min_top1)
+    ssn_tools.write_stdout(format_report(report, as_json))
+    if !report.ok { std.sys.Process.exit(1u8) }
+}

@@ -1,0 +1,212 @@
+namespace ux_core
+
+// Structural diff engine comparing two UX.md v1.0 documents.
+
+pub struct NumericChange {
+    pub key: str,
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+pub struct UxDiff {
+    pub routes_added: Vec<str>,
+    pub routes_removed: Vec<str>,
+    pub archetypes_added: Vec<str>,
+    pub archetypes_removed: Vec<str>,
+    pub budget_changes: Vec<NumericChange>,
+    pub threshold_changes: Vec<NumericChange>,
+    pub breaking_regression: bool,
+}
+
+priv fn push_num_change(mut out: Vec<NumericChange>, key: str, b: Option<u64>, a: Option<u64>) {
+    let same: bool = match (b, a) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !same {
+        out.push(NumericChange { key: key.clone(), before: b, after: a })
+    }
+}
+
+priv fn extract_str_ids_arch(archs: view Vec<ArchetypeDef>) -> Vec<str> {
+    let xs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < archs.len() {
+        match archs.get_view(i) {
+            .Some(a) => vec_push_unique(mut xs, a.id.clone()),
+            .None => {},
+        }
+        i = i + 1
+    }
+    xs
+}
+
+priv fn extract_str_ids_route(routes: view Vec<RouteRow>) -> Vec<str> {
+    let xs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < routes.len() {
+        match routes.get_view(i) {
+            .Some(r) => vec_push_unique(mut xs, r.route.clone()),
+            .None => {},
+        }
+        i = i + 1
+    }
+    xs
+}
+
+priv fn diff_lists(before: view Vec<str>, after: view Vec<str>) -> (Vec<str>, Vec<str>) {
+    let added: Vec<str> = Vec.new()
+    let removed: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < after.len() {
+        let item: str = str_at(after, i)
+        if !vec_contains_str(before, item) {
+            added.push(move item)
+        }
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < before.len() {
+        let item: str = str_at(before, j)
+        if !vec_contains_str(after, item) {
+            removed.push(move item)
+        }
+        j = j + 1
+    }
+    (added, removed)
+}
+
+pub fn diff_documents(before_raw: str, after_raw: str) -> UxDiff {
+    let fm_b: FrontmatterResult = parse_frontmatter(before_raw)
+    let fm_a: FrontmatterResult = parse_frontmatter(after_raw)
+    let sec_b: ParsedSections = parse_sections(fm_b.body)
+    let sec_a: ParsedSections = parse_sections(fm_a.body)
+
+    let (routes_added, routes_removed) = diff_lists(
+        extract_str_ids_route(sec_b.routes),
+        extract_str_ids_route(sec_a.routes),
+    )
+    let (archetypes_added, archetypes_removed) = diff_lists(
+        extract_str_ids_arch(sec_b.archetypes),
+        extract_str_ids_arch(sec_a.archetypes),
+    )
+
+    let budget_changes: Vec<NumericChange> = Vec.new()
+    let b_keys: [str; 4] = ["desktop_viewport", "left_nav_px", "right_panel_px", "content_min_px"]
+    let bi: u64 = 0
+    while bi < 4 {
+        let k: str = b_keys[bi]
+        push_num_change(mut budget_changes, k, extract_fm_u64_opt(fm_b.raw_yaml, k), extract_fm_u64_opt(fm_a.raw_yaml, k))
+        bi = bi + 1
+    }
+
+    let threshold_changes: Vec<NumericChange> = Vec.new()
+    let t_keys: [str; 4] = ["modal_max_fields", "no_spinner_below_ms", "toast_auto_dismiss_ms", "min_touch_target_px"]
+    let ti: u64 = 0
+    while ti < 4 {
+        let k: str = t_keys[ti]
+        push_num_change(mut threshold_changes, k, extract_fm_u64_opt(fm_b.raw_yaml, k), extract_fm_u64_opt(fm_a.raw_yaml, k))
+        ti = ti + 1
+    }
+
+    let breaking: bool = routes_removed.len() > 0 || archetypes_removed.len() > 0
+    UxDiff {
+        routes_added: routes_added,
+        routes_removed: routes_removed,
+        archetypes_added: archetypes_added,
+        archetypes_removed: archetypes_removed,
+        budget_changes: budget_changes,
+        threshold_changes: threshold_changes,
+        breaking_regression: breaking,
+    }
+}
+
+priv fn fmt_list_or_none(xs: view Vec<str>) -> str {
+    if xs.len() == 0 { "none" } else { join_str_vec(xs, ", ") }
+}
+
+pub fn format_diff_text(before_name: str, after_name: str, d: view UxDiff) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("UX.md Structural Diff: ")
+    b.push_str(before_name)
+    b.push_str(" -> ")
+    b.push_str(after_name)
+    b.push_str("\nRoutes added (")
+    b.push_u64(d.routes_added.len())
+    b.push_str("): ")
+    b.push_str(fmt_list_or_none(d.routes_added))
+    b.push_str("\nRoutes removed (")
+    b.push_u64(d.routes_removed.len())
+    b.push_str("): ")
+    b.push_str(fmt_list_or_none(d.routes_removed))
+    b.push_str("\nArchetypes added (")
+    b.push_u64(d.archetypes_added.len())
+    b.push_str("): ")
+    b.push_str(fmt_list_or_none(d.archetypes_added))
+    b.push_str("\nArchetypes removed (")
+    b.push_u64(d.archetypes_removed.len())
+    b.push_str("): ")
+    b.push_str(fmt_list_or_none(d.archetypes_removed))
+    b.push_str("\nBudget changes: ")
+    b.push_u64(d.budget_changes.len())
+    b.push_str("\nThreshold changes: ")
+    b.push_u64(d.threshold_changes.len())
+    b.push_str("\nBreaking regression: ")
+    b.push_str(if d.breaking_regression { "true" } else { "false" })
+    b.push_str("\n")
+    b.into_str_lossy()
+}
+
+priv fn append_json_str_array(mut b: std.bytes.Bytes, xs: view Vec<str>) {
+    b.push_str("[")
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(json_escape_str(str_at(xs, i)))
+        i = i + 1
+    }
+    b.push_str("]")
+}
+
+priv fn append_json_changes(mut b: std.bytes.Bytes, xs: view Vec<NumericChange>) {
+    b.push_str("[")
+    let i: u64 = 0
+    while i < xs.len() {
+        match xs.get_view(i) {
+            .Some(c) => {
+                if i > 0 { b.push_str(", ") }
+                b.push_str("{\"key\": ")
+                b.push_str(json_escape_str(c.key))
+                b.push_str(", \"before\": ")
+                b.push_str(opt_u64_json(c.before))
+                b.push_str(", \"after\": ")
+                b.push_str(opt_u64_json(c.after))
+                b.push_str("}")
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    b.push_str("]")
+}
+
+pub fn format_diff_json(d: view UxDiff) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\n  \"routes\": { \"added\": ")
+    append_json_str_array(mut b, d.routes_added)
+    b.push_str(", \"removed\": ")
+    append_json_str_array(mut b, d.routes_removed)
+    b.push_str(" },\n  \"archetypes\": { \"added\": ")
+    append_json_str_array(mut b, d.archetypes_added)
+    b.push_str(", \"removed\": ")
+    append_json_str_array(mut b, d.archetypes_removed)
+    b.push_str(" },\n  \"budget_changes\": ")
+    append_json_changes(mut b, d.budget_changes)
+    b.push_str(",\n  \"threshold_changes\": ")
+    append_json_changes(mut b, d.threshold_changes)
+    b.push_str(",\n  \"breaking_regression\": ")
+    b.push_str(if d.breaking_regression { "true" } else { "false" })
+    b.push_str("\n}\n")
+    b.into_str_lossy()
+}

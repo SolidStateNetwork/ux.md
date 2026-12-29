@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+priv fn prunable_dirs() -> Vec<str> {
+    [
+        ".claude/agents", ".claude/rules", ".claude/skills", ".claude",
+        ".codex/agents", ".codex", ".opencode/agents", ".opencode/plugins", ".opencode",
+        ".agents/rules", ".cursor/agents", ".cursor/skills",
+        ".github/agents", ".github/instructions",
+    ]
+}
+
+priv fn is_ssn_hook_group(group: std.json.Value) -> bool {
+    match group.get_view("hooks") {
+        .Some(hv) => match hv {
+            .List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    match items[i].get_view("command") {
+                        .Some(cv) => match cv {
+                            .Str { value } => {
+                                if std.text.contains(value, "ssn.hooks.")
+                                    || std.text.contains(value, ".agents/hooks/ssn-") { return true }
+                            },
+                            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {},
+                        },
+                        .None => {},
+                    }
+                    i = i + 1u64
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+        },
+        .None => {},
+    }
+    false
+}
+
+priv fn push_json_value_compact(mut b: std.text.Builder, v: std.json.Value) {
+    b.push_str(std.text.show(v))
+}
+
+/// Removes SSN-owned hooks from `.claude/settings.json` while preserving foreign keys/hooks.
+/// Returns `true` if the file became empty and was deleted.
+pub fn strip_ssn_claude_hooks(full_path: str) -> bool needs { std.sys.Fs } {
+    let raw = match read_text_safe(full_path, 524288u64) { .Some(s) => s, .None => { return false } }
+    let doc = match try std.json.Value.parse(raw) { .Ok(v) => v, .Err(_) => { return false } }
+    match doc {
+        .Object { keys, values } => {
+            let kept_keys: Vec<str> = Vec.new()
+            let kept_vals: Vec<str> = Vec.new()
+            let i = 0u64
+            while i < keys.len() {
+                if keys[i] != "hooks" {
+                    kept_keys.push(keys[i].clone())
+                    kept_vals.push(std.text.show(values[i]))
+                } else {
+                    match values[i] {
+                        .Object { keys: hkeys, values: hvals } => {
+                            let h_out = std.text.Builder.new()
+                            h_out.push_str("{")
+                            let h_count = 0u64
+                            let hi = 0u64
+                            while hi < hkeys.len() {
+                                match hvals[hi] {
+                                    .List { items } => {
+                                        let g_out = std.text.Builder.new()
+                                        g_out.push_str("[")
+                                        let g_count = 0u64
+                                        let gi = 0u64
+                                        while gi < items.len() {
+                                            if !is_ssn_hook_group(items[gi]) {
+                                                if g_count > 0u64 { g_out.push_str(",") }
+                                                push_json_value_compact(mut g_out, items[gi])
+                                                g_count = g_count + 1u64
+                                            }
+                                            gi = gi + 1u64
+                                        }
+                                        g_out.push_str("]")
+                                        if g_count > 0u64 {
+                                            if h_count > 0u64 { h_out.push_str(",") }
+                                            h_out.push_str(ux_core.json_escape_str(hkeys[hi])); h_out.push_str(":")
+                                            h_out.push_str(g_out.finish())
+                                            h_count = h_count + 1u64
+                                        }
+                                    },
+                                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+                                }
+                                hi = hi + 1u64
+                            }
+                            h_out.push_str("}")
+                            if h_count > 0u64 {
+                                kept_keys.push("hooks")
+                                kept_vals.push(h_out.finish())
+                            }
+                        },
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+                    }
+                }
+                i = i + 1u64
+            }
+            if kept_keys.len() == 0u64 {
+                let _rm = try std.sys.Fs.remove(full_path)
+                return true
+            }
+            let out = std.text.Builder.new()
+            out.push_str("{\n")
+            let ki = 0u64
+            while ki < kept_keys.len() {
+                if ki > 0u64 { out.push_str(",\n") }
+                out.push_str("  "); out.push_str(ux_core.json_escape_str(kept_keys[ki])); out.push_str(": "); out.push_str(kept_vals[ki])
+                ki = ki + 1u64
+            }
+            out.push_str("\n}\n")
+            let _wr = write_text_atomic(full_path, out.finish())
+            false
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+}
+
+/// Removes managed generated harness files tracked in `.agents/install-state.json`.
+pub fn clean_managed_files(root: str, force: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let removed: Vec<str> = Vec.new()
+    let retained: Vec<ManagedFileEntry> = Vec.new()
+    let state = match read_install_state(root) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) | .Err(_) => { return removed },
+    }
+    let i = 0u64
+    while i < state.files.len() {
+        let e = state.files[i]
+        let norm = match normalize_rel_path(e.path) { .Ok(n) => n, .Err(_) => { i = i + 1u64; continue } }
+        if is_protected_repo_path(norm) { i = i + 1u64; continue }
+        let full = match assert_no_symlink_chain(root, norm) { .Ok(p) => p, .Err(_) => { i = i + 1u64; continue } }
+        if !path_exists(full) { i = i + 1u64; continue }
+        let cur = read_text_safe(full, 2097152u64) ?? ""
+        if !force && blake3_hex(cur) != e.digest {
+            retained.push(ManagedFileEntry { path: e.path.clone(), digest: e.digest.clone(), ownership: e.ownership.clone() })
+        } else if e.ownership == "merged-claude-settings" {
+            if strip_ssn_claude_hooks(full) { removed.push(norm) }
+        } else {
+            let _rm = try std.sys.Fs.remove(full)
+            removed.push(norm)
+        }
+        i = i + 1u64
+    }
+    let dirs = prunable_dirs()
+    let di = 0u64
+    while di < dirs.len() {
+        let dp = join_path(root, dirs[di])
+        if is_real_dir(dp) {
+            let items = try { std.sys.Fs.list(dp)? } catch { std.sys.IoError { .. } => Vec.new() }
+            if items.len() == 0u64 { let _r = try std.sys.Fs.remove(dp) }
+        }
+        di = di + 1u64
+    }
+    let state_path = join_path(root, INSTALL_STATE_REL_PATH)
+    if retained.len() > 0u64 {
+        let next = InstallState {
+            schema_version: INSTALL_STATE_SCHEMA,
+            updated_at: now_iso(),
+            harnesses: state.harnesses,
+            stacks: state.stacks,
+            roles: state.roles,
+            files: retained,
+        }
+        let _w = write_install_state(root, next)
+    } else if path_exists(state_path) {
+        let _rm = try std.sys.Fs.remove(state_path)
+    }
+    removed
+}
+
+/// Recursively copies a regular directory tree (no symlinks) for Claude skill mirroring.
+pub fn copy_dir_no_symlink(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if !is_real_dir(src) { return false }
+    let _mk = try std.sys.Fs.make_dir_all(dst)
+    let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { .. } => { return false } }
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let sp = join_path(src, name)
+        let dp = join_path(dst, name)
+        if is_real_dir(sp) {
+            let _ok = copy_dir_no_symlink(sp, dp)
+        } else if is_regular_file(sp) {
+            match read_text_safe(sp, 2097152u64) {
+                .Some(txt) => { let _w = write_text_atomic(dp, txt) },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}

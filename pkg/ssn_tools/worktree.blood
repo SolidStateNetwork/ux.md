@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.worktree
+
+/// Default byte budget for `AGENTS.md`.
+pub const AGENTS_BUDGET_BYTES: u64 = 10240u64
+
+/// Broken relative Markdown link entry.
+pub struct BrokenLink {
+    pub file: str,
+    pub target: str,
+}
+
+/// Parsed git worktree metadata.
+pub struct WorktreeEntry {
+    pub path: str,
+    pub head: str,
+    pub branch: str,
+}
+
+/// Repository link, budget, orphan-test, and worktree conflict report.
+pub struct WorktreeReport {
+    pub ok: bool,
+    pub agents_bytes: u64,
+    pub agents_over_budget: bool,
+    pub broken_links: Vec<BrokenLink>,
+    pub orphan_test_dirs: Vec<str>,
+    pub conflicts: Vec<str>,
+}
+
+priv fn strip_code_fences(raw: str) -> str {
+    let lines = ssn_core.split_lines_lf(raw)
+    let b = std.text.Builder.new()
+    let in_fence = false
+    let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim_start(lines[i])
+        if std.text.starts_with(t, "```") { in_fence = !in_fence }
+        else if !in_fence { b.push_str(lines[i]); b.push_str("\n") }
+        i = i + 1
+    }
+    b.finish()
+}
+
+priv fn is_external_link(target: str) -> bool {
+    let low = std.text.ascii_lower_str(target)
+    std.text.starts_with(low, "http://") || std.text.starts_with(low, "https://")
+        || std.text.starts_with(low, "mailto:") || std.text.starts_with(low, "data:")
+        || std.text.starts_with(low, "#")
+}
+
+/// Extracts relative Markdown link targets from `raw`, ignoring fenced code blocks and images.
+pub fn extract_relative_links(raw: str) -> Vec<str> {
+    let stripped = strip_code_fences(raw)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < stripped.len() {
+        if std.text.byte(stripped, i) == 91u8 && (i == 0 || std.text.byte(stripped, i - 1) != 33u8) {
+            match ssn_core.find_from_opt(stripped, "](", i + 1) {
+                .None => {}
+                .Some(mid) => {
+                    match ssn_core.find_from_opt(stripped, ")", mid + 2) {
+                        .None => {}
+                        .Some(end) => {
+                            let inner = std.text.trim(ssn_core.slice_bytes(stripped, mid + 2, end))
+                            let tok = match (try std.text.split_once(inner, " ")) {
+                                .Ok(p) => p.before,
+                                .Err(_) => inner,
+                            }
+                            let no_frag = match (try std.text.split_once(tok, "#")) {
+                                .Ok(p) => p.before,
+                                .Err(_) => tok,
+                            }
+                            let clean = match (try std.text.split_once(no_frag, "?")) {
+                                .Ok(p) => p.before,
+                                .Err(_) => no_frag,
+                            }
+                            if clean != "" && !is_external_link(clean) {
+                                out.push(clean)
+                            }
+                            i = end
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Parses `git worktree list --porcelain -z` output into entries.
+pub fn parse_worktrees_z(raw: str) -> Vec<WorktreeEntry> {
+    let out: Vec<WorktreeEntry> = Vec.new()
+    let cur_path = ""; let cur_head = ""; let cur_branch = ""
+    let start = 0u64; let i = 0u64
+    while i <= raw.len() {
+        let is_sep = i == raw.len() || std.text.byte(raw, i) == 0u8
+        if is_sep {
+            let tok = ssn_core.slice_bytes(raw, start, i)
+            if tok == "" {
+                if cur_path != "" {
+                    out.push(WorktreeEntry { path: cur_path, head: cur_head, branch: cur_branch })
+                    cur_path = ""; cur_head = ""; cur_branch = ""
+                }
+            } else if std.text.starts_with(tok, "worktree ") {
+                cur_path = ssn_core.slice_bytes(tok, 9, tok.len())
+            } else if std.text.starts_with(tok, "HEAD ") {
+                cur_head = ssn_core.slice_bytes(tok, 5, tok.len())
+            } else if std.text.starts_with(tok, "branch ") {
+                let raw_b = ssn_core.slice_bytes(tok, 7, tok.len())
+                cur_branch = if std.text.starts_with(raw_b, "refs/heads/") {
+                    ssn_core.slice_bytes(raw_b, 11, raw_b.len())
+                } else { raw_b }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if cur_path != "" { out.push(WorktreeEntry { path: cur_path, head: cur_head, branch: cur_branch }) }
+    out
+}
+
+priv fn is_test_filename(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    std.text.contains(low, ".test.") || std.text.contains(low, ".spec.")
+        || std.text.ends_with(low, "_tests.blood") || std.text.ends_with(low, "_test.blood")
+        || std.text.ends_with(low, "_test.go") || std.text.starts_with(low, "test_")
+}
+
+priv fn check_conflicts() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = Vec.new()
+    let args: Vec<str> = Vec.new()
+    args.push("worktree"); args.push("list"); args.push("--porcelain"); args.push("-z")
+    let res = ssn_tools.run_proc("git", args)
+    if !res.ok { return out }
+    let wts = parse_worktrees_z(res.stdout)
+    let i = 0u64
+    while i < wts.len() {
+        let j = i + 1
+        while j < wts.len() {
+            if wts[i].head != "" && wts[j].head != "" && wts[i].head != wts[j].head {
+                let margs: Vec<str> = Vec.new()
+                margs.push("merge-tree"); margs.push("--write-tree"); margs.push(wts[i].head.clone()); margs.push(wts[j].head.clone())
+                let mr = ssn_tools.run_proc("git", margs)
+                if !mr.ok {
+                    let a = if wts[i].branch != "" { wts[i].branch } else { wts[i].head }
+                    let b = if wts[j].branch != "" { wts[j].branch } else { wts[j].head }
+                    out.push("conflict: ${a} <-> ${b}")
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Audits markdown links, `AGENTS.md` byte budget, orphan test dirs, and optional worktree conflicts.
+pub fn audit_repo(root: str, board: bool) -> WorktreeReport needs { std.sys.Fs, std.sys.Process } {
+    let files = ssn_tools.walk_files(root, ssn_tools.default_skip_dirs())
+    let broken: Vec<BrokenLink> = Vec.new()
+    let i = 0u64
+    while i < files.len() {
+        let rel = files[i]
+        if std.text.ends_with(std.text.ascii_lower_str(rel), ".md") {
+            let full = ssn_core.posix_join_norm(root, rel)
+            let dir = ssn_core.posix_dirname(full)
+            match ssn_tools.read_opt(full) {
+                .None => {}
+                .Some(txt) => {
+                    let links = extract_relative_links(txt)
+                    let li = 0u64
+                    while li < links.len() {
+                        let target = links[li].clone()
+                        let resolved = ssn_core.posix_join_norm(dir, target)
+                        if !ssn_tools.path_exists(resolved) {
+                            broken.push(BrokenLink { file: rel.clone(), target: target })
+                        }
+                        li = li + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    let agents_bytes = match ssn_tools.read_opt(ssn_core.posix_join_norm(root, "AGENTS.md")) {
+        .Some(txt) => txt.len(),
+        .None => 0u64,
+    }
+    let over = agents_bytes >= AGENTS_BUDGET_BYTES
+    let orphans: Vec<str> = Vec.new()
+    let test_dirs = Vec.new(); test_dirs.push("tests"); test_dirs.push("test"); test_dirs.push("__tests__")
+    i = 0
+    while i < test_dirs.len() {
+        let dname = test_dirs[i]
+        let dp = ssn_core.posix_join_norm(root, dname)
+        if ssn_tools.is_dir(dp) {
+            let tfiles = ssn_tools.walk_files(dp, ssn_tools.default_skip_dirs())
+            let found = false; let ti = 0u64
+            while ti < tfiles.len() { if is_test_filename(ssn_core.posix_basename(tfiles[ti])) { found = true }; ti = ti + 1 }
+            if !found { orphans.push(dname.clone()) }
+        }
+        i = i + 1
+    }
+    let conflicts = if board { check_conflicts() } else { Vec.new() }
+    WorktreeReport {
+        ok: broken.len() == 0 && !over && conflicts.len() == 0,
+        agents_bytes: agents_bytes,
+        agents_over_budget: over,
+        broken_links: broken,
+        orphan_test_dirs: orphans,
+        conflicts: conflicts,
+    }
+}
+
+/// Entrypoint for `ssn_tools.worktree.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    let root = match ssn_tools.flag_val(args, "--root") { .Some(r) => r, .None => "." }
+    let board = ssn_tools.has_flag(args, "--board")
+    let strict = ssn_tools.has_flag(args, "--strict")
+    let as_json = ssn_tools.has_flag(args, "--json")
+    let r = audit_repo(root, board)
+    if as_json {
+        let b = std.text.Builder.new()
+        b.push_str("{\"ok\":"); b.push_str(if r.ok { "true" } else { "false" })
+        b.push_str(",\"agentsBytes\":"); b.push_u64(r.agents_bytes)
+        b.push_str(",\"brokenLinks\":"); b.push_u64(r.broken_links.len())
+        b.push_str(",\"orphanTestDirs\":"); b.push_str(ssn_tools.json_str_array(r.orphan_test_dirs))
+        b.push_str(",\"conflicts\":"); b.push_str(ssn_tools.json_str_array(r.conflicts))
+        b.push_str("}\n")
+        ssn_tools.write_stdout(b.finish())
+    } else {
+        ssn_tools.write_stdout("Worktree audit: agentsBytes=${r.agents_bytes} brokenLinks=${r.broken_links.len()} orphans=${r.orphan_test_dirs.len()} conflicts=${r.conflicts.len()}\n")
+    }
+    if !r.ok || (strict && r.orphan_test_dirs.len() > 0) { std.sys.Process.exit(1u8) }
+}

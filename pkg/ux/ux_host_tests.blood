@@ -1,0 +1,210 @@
+namespace ux
+
+// Unit and integration tests for pkg/ux host CLI, code-rules, scaffold, and MCP.
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs } {
+    let dir: str = "/tmp/ux-host-test-${tag}"
+    if dir_exists(dir) { let _ = try std.sys.Fs.remove_tree(dir) }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    if dir_exists(dir) { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+priv fn has_finding_rule(rep: view ValidateReport, rule: str) -> bool {
+    let i: u64 = 0
+    while i < rep.findings.len() {
+        match rep.findings.get_view(i) {
+            .Some(f) => { if f.rule == rule { return true } },
+            .None => {},
+        }
+        i = i + 1
+    }
+    false
+}
+
+test "cli version and help dispatch" {
+    provide { std.sys.Host } {
+        let v_args: Vec<str> = Vec.new()
+        v_args.push("--version")
+        assert ux.cli.dispatch(v_args) == 0
+        let h_args: Vec<str> = Vec.new()
+        h_args.push("--help")
+        assert ux.cli.dispatch(h_args) == 0
+        let bad_args: Vec<str> = Vec.new()
+        bad_args.push("unknown-cmd")
+        assert ux.cli.dispatch(bad_args) == 1
+    }
+}
+
+test "extract detects blood stack and routes excluding tests" {
+    provide { std.sys.Host } {
+        let dir: str = make_temp_dir("extract")
+        let _ = write_text_file(
+            join_path(dir, "package.blood"),
+            "Package {\n    name: \"demo-web\"\n    deps: [Dep { name: \"ui.web\" }]\n}\n",
+        )
+        let _ = write_text_file(join_path(dir, "DESIGN.md"), "# Design\nBreakpoints: 640px mobile.\n")
+        let _ = write_text_file(join_path(dir, "src/views/index.blood"), "namespace demo\npub const ROUTE: str = \"/dashboard\"\n")
+        let _ = write_text_file(join_path(dir, "src/views/ignored_tests.blood"), "namespace demo\npub const ROUTE: str = \"/should-ignore\"\n")
+        let _ = write_text_file(join_path(dir, "src/routes/settings.blood"), "namespace demo\n@http.get(path: \"/settings\")\npub fn page() {}\n")
+
+        let res: ExtractResult = extract_dir(dir)
+        assert res.project == "demo-web"
+        assert res.platform_profile == "web-app"
+        assert res.framework == "blood-ui-web"
+        assert res.has_design_md
+        assert res.mobile_max == 639
+        assert ux_core.vec_contains_str(res.discovered_routes, "/dashboard")
+        assert ux_core.vec_contains_str(res.discovered_routes, "/settings")
+        assert ux_core.vec_contains_str(res.discovered_routes, "/")
+        assert !ux_core.vec_contains_str(res.discovered_routes, "/should-ignore")
+
+        let json: str = format_extract_json(res)
+        assert std.text.contains(json, "\"framework\": \"blood-ui-web\"")
+        assert std.text.contains(json, "\"discovered_routes\"")
+        cleanup_dir(dir)
+    }
+}
+
+test "generate supports preset overrides and scan input" {
+    provide { std.sys.Host } {
+        let dir: str = make_temp_dir("generate")
+        let scan_path: str = join_path(dir, "ux-scan.json")
+        let _ = write_text_file(
+            scan_path,
+            "{\"project\":\"Scanned App\",\"inferred_archetype\":\"developer-tool\",\"platform_profile\":\"desktop-app\",\"token_source\":\"standalone\"}\n",
+        )
+        let opts: GenerateOptions = GenerateOptions {
+            preset: .Some("linear"),
+            archetype: .None,
+            project: .Some("Acme Workspace"),
+            profile: .Some("web-app"),
+            from_scan: .None,
+            output: join_path(dir, "UX.md"),
+        }
+        let (ok, content, arch) = generate_spec_content(opts)
+        assert ok
+        assert arch == "b2b-saas-workspace"
+        assert std.text.contains(content, "project: \"Acme Workspace\"")
+        assert std.text.contains(content, "# UX.md: Acme Workspace")
+
+        let scan_opts: GenerateOptions = GenerateOptions {
+            preset: .None,
+            archetype: .None,
+            project: .None,
+            profile: .None,
+            from_scan: .Some(scan_path),
+            output: join_path(dir, "UX-scan.md"),
+        }
+        let (ok2, content2, arch2) = generate_spec_content(scan_opts)
+        assert ok2
+        assert arch2 == "developer-tool"
+        assert std.text.contains(content2, "project: \"Scanned App\"")
+        cleanup_dir(dir)
+    }
+}
+
+test "check-code enforces all 5 blood rules and exempts ux_tokens.blood" {
+    provide { std.sys.Host } {
+        let dir: str = make_temp_dir("code")
+        let spec: str = ux_core.build_archetype_spec("b2b-saas-workspace", "Code Check", "web-app", "standalone")
+        let spec_path: str = join_path(dir, "UX.md")
+        let _ = write_text_file(spec_path, spec)
+        let _ = write_text_file(join_path(dir, "src/ux/ux_tokens.blood"), "namespace ux\npub const Z_INDEX_HIGH: u64 = 999\n")
+        let _ = write_text_file(
+            join_path(dir, "src/views/bad.blood"),
+            "namespace demo\npub const ROUTE: str = \"/unlisted\"\npub fn bad() {\n    let on_click = .Noop\n    let z_index = 999\n}\n",
+        )
+        let rep: ValidateReport = validate_file(spec_path, true, .Some(dir.clone()), false)
+        assert !rep.valid
+        assert has_finding_rule(rep, "route-parity")
+        assert has_finding_rule(rep, "missing-code-route")
+        assert has_finding_rule(rep, "missing-layout-primitive")
+        assert has_finding_rule(rep, "dead-handler")
+        assert has_finding_rule(rep, "rogue-z-index")
+        cleanup_dir(dir)
+    }
+}
+
+test "scaffold writes 5 pure blood files and preview plus diff work" {
+    provide { std.sys.Host } {
+        let dir: str = make_temp_dir("spd")
+        let spec_a: str = ux_core.build_archetype_spec("b2b-saas-workspace", "Alpha", "web-app", "standalone")
+        let spec_b: str = ux_core.build_archetype_spec("developer-tool", "Beta", "web-app", "standalone")
+        let path_a: str = join_path(dir, "UX-a.md")
+        let path_b: str = join_path(dir, "UX-b.md")
+        let _ = write_text_file(path_a, spec_a)
+        let _ = write_text_file(path_b, spec_b)
+        let sdir: str = join_path(dir, "src/ux")
+        let srep: ScaffoldReport = scaffold_from_file(path_a, sdir)
+        assert srep.ok
+        assert srep.files_written.len() == 5
+        assert file_exists(join_path(sdir, "ux_tokens.blood"))
+        assert file_exists(join_path(sdir, "app_shell.blood"))
+        assert file_exists(join_path(sdir, "page_header.blood"))
+        assert file_exists(join_path(sdir, "page_section.blood"))
+        assert file_exists(join_path(sdir, "data_state_boundary.blood"))
+        let prev_path: str = join_path(dir, "ux-preview.html")
+        assert preview_to_file(path_a, prev_path).is_none()
+        let prev_html: str = read_text_opt(prev_path).unwrap_or("")
+        assert std.text.contains(prev_html, "1280px")
+        assert std.text.contains(prev_html, "768px")
+        assert std.text.contains(prev_html, "375px")
+        let (dok, djson) = diff_files(path_a, path_b, true)
+        assert dok
+        assert std.text.contains(djson, "\"routes\"")
+        assert std.text.contains(djson, "\"added\"")
+        cleanup_dir(dir)
+    }
+}
+
+test "mcp session round-trip serves 6 tools and 2 resources" {
+    provide { std.sys.Host } {
+        let dir: str = make_temp_dir("mcp")
+        let spec_path: str = join_path(dir, "UX.md")
+        let _ = write_text_file(
+            spec_path,
+            ux_core.build_archetype_spec("b2b-saas-workspace", "MCP Test", "web-app", "standalone"),
+        )
+        let root: str = find_repo_root(".")
+        let cat: mcp.Catalog = match try build_mcp_catalog(root) { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert cat.tools().len() == 6
+        let cfg: mcp.Session.Config = mcp.Session.Config.new("ux-md", "2.0.0")
+        let sess: mcp.Session = match try mcp.Session.new(move cfg, move cat) { .Ok(s) => s, .Err(_) => { assert false; return } }
+
+        let init_msg: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}")
+        assert ux.mcp.dispatch_message(mut sess, root, init_msg.view_of()).len() >= 1
+        let notif: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}")
+        let _ = ux.mcp.dispatch_message(mut sess, root, notif.view_of())
+
+        let list_tools: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        let r2: Vec<std.bytes.Bytes> = ux.mcp.dispatch_message(mut sess, root, list_tools.view_of())
+        assert r2.len() >= 1
+        let r2_txt: str = match r2.get_view(0) { .Some(b) => { let c: std.bytes.Bytes = std.bytes.Bytes.new(); c.push_bytes(b.view_of()); c.into_str_lossy() }, .None => "" }
+        assert std.text.contains(r2_txt, "ux_extract")
+        assert std.text.contains(r2_txt, "ux_validate")
+        assert std.text.contains(r2_txt, "ux_scaffold")
+
+        let list_res: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\",\"params\":{}}")
+        let r3: Vec<std.bytes.Bytes> = ux.mcp.dispatch_message(mut sess, root, list_res.view_of())
+        assert r3.len() >= 1
+        let r3_txt: str = match r3.get_view(0) { .Some(b) => { let c: std.bytes.Bytes = std.bytes.Bytes.new(); c.push_bytes(b.view_of()); c.into_str_lossy() }, .None => "" }
+        assert std.text.contains(r3_txt, "spec.md")
+        assert std.text.contains(r3_txt, "ux-md.schema.json")
+
+        let call_val: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ux_validate\",\"arguments\":{\"file\":\"${spec_path}\",\"strict\":true}}}")
+        let r4: Vec<std.bytes.Bytes> = ux.mcp.dispatch_message(mut sess, root, call_val.view_of())
+        assert r4.len() >= 1
+        let r4_txt: str = match r4.get_view(0) { .Some(b) => { let c: std.bytes.Bytes = std.bytes.Bytes.new(); c.push_bytes(b.view_of()); c.into_str_lossy() }, .None => "" }
+        assert std.text.contains(r4_txt, "valid")
+
+        let scaf_dir: str = join_path(dir, "scaf")
+        let call_scaf: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"ux_scaffold\",\"arguments\":{\"file\":\"${spec_path}\",\"out_dir\":\"${scaf_dir}\"}}}")
+        assert ux.mcp.dispatch_message(mut sess, root, call_scaf.view_of()).len() >= 1
+        assert file_exists(join_path(scaf_dir, "app_shell.blood"))
+        cleanup_dir(dir)
+    }
+}

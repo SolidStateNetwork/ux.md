@@ -1,0 +1,6 @@
+---
+description: "SolidStateNetwork core AI governance, blackbox boundaries, and post-task memory sync."
+globs: ["**/*"]
+alwaysApply: true
+---
+Always read and strictly enforce `AGENTS.md`, `.agents/stacks/blood.md`, and `.ai/` (`01-architecture.md` through `06-domain-glossary.md`) before generating or modifying code. Never bypass documented module interfaces, leave unfinished production stubs, or introduce unapproved dependencies or capability grants. Apply `.agents/skills/ssn-dev/SKILL.md` for structured multi-file engineering, `.agents/skills/ssn-security/SKILL.md` for security-sensitive edits, `.agents/skills/ssn-ship/SKILL.md` when explicitly asked to ship pull requests, `.agents/skills/ssn-design/SKILL.md` for `DESIGN.md`, `.agents/skills/ssn-ux/SKILL.md` for `UX.md`, and `.agents/skills/ssn-docs/SKILL.md` whenever creating or updating `README.md`. When working inside an initialized target project, update `.ai/03-roadmap.md` and `.ai/04-decisions.md` after completing any task.

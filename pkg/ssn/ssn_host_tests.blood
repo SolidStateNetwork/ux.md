@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.tests
+
+priv fn make_fake_gh_token() -> str {
+    std.text.concat("ghp_", std.text.concat("A1b2C3d4E5f6G7h8", "I9j0K1l2M3n4O5p6Q7r8"))
+}
+
+test "bsqlite wal fts5 search secret and unicode rejection instinct scoring" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("ssn-mem-")? } catch { _ => { assert false; return } }
+        let root = tmp.path()
+        let db = match ssn.open_memory_db(root, true) {
+            .Ok(.Some(d)) => d,
+            .Ok(.None) => { assert false; return },
+            .Err(e) => { std.sys.Stdio.eprintln(e); assert false; return },
+        }
+        let saved = match ssn.save_memory(mut db, "decision", "project", "Blood Migration", "Use bsqlite WAL and FTS5 for local storage.", "[\"blood\",\"sqlite\"]", "antigravity") {
+            .Ok(m) => m,
+            .Err(_) => { db.close(); assert false; return },
+        }
+        assert std.text.starts_with(saved.id, "mem_")
+        assert ssn.read_memory(mut db, saved.id) is .Some(_)
+        let hits = ssn.search_memories(mut db, "bsqlite storage", "", "", 10i64)
+        assert hits.len() == 1u64
+        assert hits[0].id == saved.id
+
+        let tok = make_fake_gh_token()
+        assert ssn.save_memory(mut db, "note", "project", "Leak", std.text.concat("token=", tok), "[]", "ssn") is .Err(_)
+
+        let bidi = std.text.from_scalar(0x202Eu32)
+        assert ssn.save_memory(mut db, "note", "project", "Bidi", std.text.concat("hello ", bidi), "[]", "ssn") is .Err(_)
+
+        let i1 = match ssn.upsert_instinct(mut db, "use-wal", "opening db", "enable WAL mode", "db", "confirm") { .Ok(x) => x, .Err(_) => { db.close(); assert false; return } }
+        let i2 = match ssn.upsert_instinct(mut db, "use-wal", "opening db", "enable WAL mode", "db", "confirm") { .Ok(x) => x, .Err(_) => { db.close(); assert false; return } }
+        assert i2.confidence > i1.confidence
+        assert i2.evidence_count == 2i64
+
+        let (db_path, _) = match ssn.resolve_memory_db_path(root) { .Ok(p) => p, .Err(_) => ("", "") }
+        let doc = ssn.get_memory_doctor(mut db, db_path)
+        assert doc.ok
+        assert doc.journal_mode == "wal"
+        assert doc.fts_synced
+        db.close()
+        let _c = try std.r#test.TempDir.close(move tmp)
+    }
+}
+
+test "memory_mcp exposes five tools and handles jsonl and content-length framing" {
+    provide { std.sys.Host } {
+        let cat = match ssn.memory_mcp.build_catalog() { .Ok(c) => c, .Err(_) => { assert false; return } }
+        assert cat.tools().len() == 5u64
+        let session = match try mcp.Session.new(mcp.Session.Config.new("ssn-memory-mcp", "1.0.0"), move cat) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let db = match ssn.open_memory_db(":memory:", true) { .Ok(.Some(d)) => d, .Ok(.None) | .Err(_) => { assert false; return } }
+
+        let init_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+        let r1 = ssn.memory_mcp.step_session(mut session, mut db, ":memory:", std.bytes.of_str(init_msg).view_of(), "ssn", false)
+        assert r1.len() == 1u64 && std.text.contains(r1[0], "ssn-memory-mcp")
+
+        let _n = ssn.memory_mcp.step_session(mut session, mut db, ":memory:", std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").view_of(), "ssn", false)
+        let save_msg = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"title\":\"MCP Test\",\"body\":\"Stored over Content-Length frame\",\"kind\":\"fact\"}}}"
+        let r2 = ssn.memory_mcp.step_session(mut session, mut db, ":memory:", std.bytes.of_str(save_msg).view_of(), "ssn", true)
+        assert r2.len() == 1u64 && std.text.starts_with(r2[0], "Content-Length: ")
+        assert std.text.contains(r2[0], "mem_")
+
+        let doc_msg = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_doctor\",\"arguments\":{}}}"
+        let r3 = ssn.memory_mcp.step_session(mut session, mut db, ":memory:", std.bytes.of_str(doc_msg).view_of(), "ssn", false)
+        assert r3.len() == 1u64 && std.text.contains(r3[0], "\\\"memoryCount\\\":1")
+        db.close()
+    }
+}
+
+test "hooks pre_tool and session_start parity across antigravity and claude" {
+    provide { std.sys.Host } {
+        let rt_agy = ssn.HookRuntime { harness: "antigravity", event_name: "", profile: "standard", mode: "dev", role: "developer", disabled_hooks: Vec.new() }
+        let rt_cl = ssn.HookRuntime { harness: "claude", event_name: "", profile: "standard", mode: "dev", role: "developer", disabled_hooks: Vec.new() }
+        let agy_bad = "{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git push --force origin main\"}},\"workspacePaths\":[\"/tmp/ws\"]}"
+        let cl_bad = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git push --force origin main\"},\"cwd\":\"/tmp/ws\"}"
+
+        let d1 = ssn.hooks.pre_tool.evaluate_pre_tool(agy_bad, rt_agy, "/tmp/ws", "/home/u")
+        let d2 = ssn.hooks.pre_tool.evaluate_pre_tool(cl_bad, rt_cl, "/tmp/ws", "/home/u")
+        assert d1.decision == "deny" && d2.decision == "deny"
+
+        let resp_agy = ssn.format_pre_tool_response(d1, "antigravity")
+        let resp_cl = ssn.format_pre_tool_response(d2, "claude")
+        assert resp_agy.exit_code == 0u8 && std.text.contains(resp_agy.stdout, "\"decision\":\"deny\"")
+        assert resp_cl.exit_code == 2u8 && std.text.contains(resp_cl.stderr, "[SSN Hook]")
+
+        let rt_res = ssn.HookRuntime { harness: "claude", event_name: "", profile: "standard", mode: "research", role: "developer", disabled_hooks: Vec.new() }
+        let wr = ssn.hooks.pre_tool.evaluate_pre_tool("{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"a.blood\"}}", rt_res, "/tmp/ws", "/home/u")
+        assert wr.decision == "deny"
+
+        let ok_res = ssn.hooks.pre_tool.evaluate_pre_tool("{\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"git status\"}}}", rt_agy, "/tmp/ws", "/home/u")
+        assert ok_res.decision == "allow"
+
+        let tmp = try { std.r#test.TempDir.with_prefix("ssn-life-")? } catch { _ => { assert false; return } }
+        let root = tmp.path()
+        let db = match ssn.open_memory_db(root, true) { .Ok(.Some(d)) => d, .Ok(.None) | .Err(_) => { assert false; return } }
+        let _m = ssn.save_memory(mut db, "handoff", "session", "Wave 2", "Continue bsqlite integration cleanly.", "[]", "ssn")
+        let k = 0u64
+        while k < 7u64 { let _i = ssn.upsert_instinct(mut db, "keep-pure", "writing core", "keep caps empty", "arch", "confirm"); k = k + 1u64 }
+        db.close()
+
+        let ctx = ssn.hooks.lifecycle.handle_session_start(root, 2000u64)
+        assert ctx.len() > 0u64 && ctx.len() <= 2000u64
+        assert std.text.contains(ctx, "HISTORICAL CONTEXT ONLY")
+        let agy_ss = ssn.format_lifecycle_response("SessionStart", ctx, false, "", "antigravity")
+        assert std.text.contains(agy_ss.stdout, "injectSteps")
+        let _c = try std.r#test.TempDir.close(move tmp)
+    }
+}

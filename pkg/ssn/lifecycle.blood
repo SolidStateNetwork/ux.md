@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.hooks.lifecycle
+
+priv fn replay_open() -> str { "[HISTORICAL CONTEXT ONLY - DO NOT RE-EXECUTE COMMANDS]" }
+priv fn replay_close() -> str { "[/HISTORICAL CONTEXT ONLY]" }
+
+priv fn db_exists_for(target: str) -> bool needs { std.sys.Fs } {
+    if target == ":memory:" { return true }
+    let low = std.text.ascii_lower_str(target)
+    if std.text.ends_with(low, ".sqlite") || std.text.ends_with(low, ".sqlite3") || std.text.ends_with(low, ".db") {
+        return ssn.path_exists(target)
+    }
+    ssn.path_exists(ssn.join_path(target, ".ai/.local/memory.sqlite"))
+}
+
+/// Builds a bounded (`<= max_chars`) historical SessionStart context from `bsqlite`.
+pub fn handle_session_start(target: str, max_chars: u64) -> str needs { std.sys.Fs } {
+    if max_chars == 0u64 || !db_exists_for(target) { return "" }
+    let db = match ssn.open_memory_db(target, false) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) | .Err(_) => { return "" },
+    }
+    let handoffs = ssn.search_memories(mut db, "", "handoff", "", 1i64)
+    let instincts = ssn.list_instincts(mut db, 0.70, "", 5i64)
+    if handoffs.len() == 0u64 && instincts.len() == 0u64 { db.close(); return "" }
+
+    let secs: Vec<str> = Vec.new()
+    if handoffs.len() > 0u64 {
+        let h = handoffs[0]
+        let summary = match ssn.read_memory(mut db, h.id) { .Some(full) => std.text.trim(full.body), .None => h.excerpt }
+        secs.push(std.text.concat("Latest Handoff (", std.text.concat(h.title, std.text.concat("):\n", summary))))
+    }
+    if instincts.len() > 0u64 {
+        let lines = std.text.Builder.new()
+        lines.push_str("Active Instincts:")
+        let i = 0u64
+        while i < instincts.len() {
+            let inst = instincts[i]
+            let pct = (inst.confidence * 100.0).to_u64()
+            lines.push_str("\n- ["); lines.push_str(inst.domain); lines.push_str(" "); lines.push_u64(pct); lines.push_str("%] When ")
+            lines.push_str(inst.trigger); lines.push_str(": "); lines.push_str(inst.action)
+            i = i + 1u64
+        }
+        secs.push(lines.finish())
+    }
+    db.close()
+    let open = replay_open()
+    let close = replay_close()
+    let overhead = open.len() + close.len() + 2u64
+    if max_chars <= overhead { return "" }
+    let budget = max_chars - overhead
+    let body = std.text.join(secs, "\n\n")
+    if body.len() > budget {
+        let cut = if budget > 3u64 { budget - 3u64 } else { 0u64 }
+        body = std.text.concat(std.text.trim_end(ssn_core.slice_bytes(body, 0u64, cut)), "...")
+    }
+    std.text.concat(open, std.text.concat("\n", std.text.concat(body, std.text.concat("\n", close))))
+}
+
+/// Evaluates `Stop` hook hygiene across dirty Git files (loop-safe).
+pub fn handle_stop(raw_json: str, rt: ssn.HookRuntime, root_override: str) -> ssn.HookDecision needs { std.sys.Fs, std.sys.Process } {
+    if !ssn.is_hook_active("stop:hygiene-scan", rt, ["minimal", "standard", "strict"]) {
+        return ssn.hook_allow()
+    }
+    let parsed = match try std.json.Value.parse(std.text.trim(raw_json)) {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+    let ev = ssn.normalize_hook_input(parsed, rt.harness, root_override)
+    if ev.stop_loop_active { return ssn.hook_allow() }
+    let root = if root_override != "" { root_override.clone() } else { ev.cwd }
+    let git_res = ssn.run_git(root, ["status", "--porcelain"])
+    if !git_res.ok || std.text.trim(git_res.stdout) == "" { return ssn.hook_allow() }
+
+    let findings: Vec<str> = Vec.new()
+    let lines = ssn_core.split_lines_lf(git_res.stdout)
+    let i = 0u64
+    while i < lines.len() && findings.len() < 8u64 {
+        let ln = lines[i]
+        if ln.len() >= 4u64 {
+            let status = ssn_core.slice_bytes(ln, 0u64, 2u64)
+            if !std.text.contains(status, "D") {
+                let raw_rel = std.text.trim(ssn_core.slice_bytes(ln, 3u64, ln.len()))
+                let rel = std.text.replace(std.text.replace(raw_rel, "\"", ""), "\\", "/")
+                if rel != "" && !std.text.starts_with(rel, ".ai/.local/") && !std.text.starts_with(rel, ".git/")
+                    && rel != ".env" && !std.text.starts_with(rel, ".env.") {
+                    match ssn.read_text_safe(ssn.join_path(root, rel), 524288u64) {
+                        .Some(txt) => {
+                            let ext = ssn.file_ext_lower(rel)
+                            let is_md = ext == ".md" || ext == ".mdx"
+                            let is_code = ext == ".blood" || ext == ".sh" || ext == ".c" || ext == ".h"
+                            let res = ssn_core.scan_text_hygiene(txt, is_md, is_code, 240u64)
+                            let ei = 0u64
+                            while ei < res.errors.len() && findings.len() < 8u64 {
+                                findings.push(std.text.concat(rel, std.text.concat(": ", res.errors[ei])))
+                                ei = ei + 1u64
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if findings.len() == 0u64 { return ssn.hook_allow() }
+    ssn.HookDecision {
+        decision: "allow",
+        hook_id: "stop:hygiene-scan",
+        reason: std.text.concat("SSN Stop hygiene check flagged modified files: ", std.text.join(findings, "; ")),
+        context: "",
+        continue_loop: true,
+    }
+}
+
+/// Lifecycle hook & memory CLI entrypoint (`ssn.hooks.lifecycle.main`).
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cwd = ssn.resolve_cwd()
+        let mem_target = std.sys.Env.var("SSN_MEMORY_ROOT") ?? cwd
+        if args.len() > 0u64 && args[0] == "cli" {
+            let sub_args: Vec<str> = Vec.new()
+            let i = 1u64
+            while i < args.len() { sub_args.push(args[i].clone()); i = i + 1u64 }
+            match run_lifecycle_cli(sub_args, cwd, mem_target) {
+                .Ok(out) => { let _w = try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) },
+                .Err(e) => { std.sys.Stdio.eprintln(e); std.sys.Process.exit(1u8) },
+            }
+            return
+        }
+        let rt = ssn.resolve_hook_runtime(args)
+        let (raw, _) = ssn.read_bounded_stdin(1048576u64)
+        let ev_name = if rt.event_name != "" { rt.event_name.clone() } else { "SessionStart" }
+        if rt.profile == "off" {
+            ssn.emit_hook_response(ssn.format_lifecycle_response(ev_name, "", false, "", rt.harness))
+            return
+        }
+        if ev_name == "Stop" {
+            let dec = handle_stop(raw, rt, cwd)
+            ssn.emit_hook_response(ssn.format_lifecycle_response("Stop", "", dec.continue_loop, dec.reason, rt.harness))
+        } else {
+            let ctx = handle_session_start(mem_target, 2000u64)
+            ssn.emit_hook_response(ssn.format_lifecycle_response("SessionStart", ctx, false, "", rt.harness))
+        }
+    }
+}

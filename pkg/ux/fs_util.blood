@@ -1,0 +1,184 @@
+namespace ux
+
+// Shared filesystem, path, string, and CLI argument helpers for pkg/ux.
+
+pub fn find_sub(hay: str, needle: str) -> Option<u64> {
+    try std.text.find(hay, needle)
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = match try std.sys.Fs.exists(path) { .Ok(b) => b, .Err(_) => false }
+    if !ok { return false }
+    match try std.sys.Fs.stat(path) { .Ok(st) => st.kind is .File, .Err(_) => false }
+}
+
+pub fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = match try std.sys.Fs.exists(path) { .Ok(b) => b, .Err(_) => false }
+    if !ok { return false }
+    match try std.sys.Fs.stat(path) { .Ok(st) => st.kind is .Dir, .Err(_) => false }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !file_exists(path) { return .None }
+    try std.sys.Fs.read_text(path)
+}
+
+pub fn write_text_file(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = parent_dir(path)
+    if dir.len() > 0 && dir != "." && !dir_exists(dir) {
+        match try std.sys.Fs.make_dir_all(dir) {
+            .Ok(_) => {},
+            .Err(_) => { return .Some("Failed to create directory ${dir}") },
+        }
+    }
+    match try std.sys.write_text(path, content) {
+        .Ok(_) => .None,
+        .Err(_) => .Some("Failed to write ${path}"),
+    }
+}
+
+pub fn is_abs_path(p: str) -> bool { p.len() > 0 && p.byte(0) == '/' }
+
+pub fn join_path(base: str, child: str) -> str {
+    if base.len() == 0 || base == "." { return child.clone() }
+    if child.len() == 0 { return base.clone() }
+    if is_abs_path(child) { return child.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(base)
+    if base.byte(base.len() - 1) != '/' { out.push_byte('/') }
+    out.push_str(child)
+    out.into_str_lossy()
+}
+
+pub fn parent_dir(p: str) -> str {
+    let end: u64 = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end = end - 1 }
+    let i: u64 = end
+    while i > 0 {
+        i = i - 1
+        if p.byte(i) == '/' {
+            if i == 0 { return "/" }
+            return ux_core.slice_str(p, 0, i)
+        }
+    }
+    "."
+}
+
+pub fn base_name(p: str) -> str {
+    let end: u64 = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end = end - 1 }
+    let i: u64 = end
+    while i > 0 {
+        i = i - 1
+        if p.byte(i) == '/' { return ux_core.slice_str(p, i + 1, end) }
+    }
+    ux_core.slice_str(p, 0, end)
+}
+
+pub fn strip_prefix_dir(base: str, full: str) -> str {
+    let b: str = base.clone()
+    while b.len() > 1 && b.byte(b.len() - 1) == '/' {
+        b = ux_core.slice_str(b, 0, b.len() - 1)
+    }
+    if full.len() > b.len() && ux_core.slice_str(full, 0, b.len()) == b
+        && full.byte(b.len()) == '/' {
+        return ux_core.slice_str(full, b.len() + 1, full.len())
+    }
+    full.clone()
+}
+
+pub fn is_skipped_dir_name(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "target"
+        || name == "dist" || name == ".blood" || name == "build"
+}
+
+priv fn walk_blood_dir(dir: str, exclude_tests: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !dir_exists(dir) { return }
+    let entries: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es,
+        .Err(_) => { return },
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries.get_view(i) {
+            .Some(e) => {
+                let name: str = e.name.clone()
+                if name.len() > 0 && name != "." && name != ".." {
+                    let full: str = join_path(dir, name)
+                    if e.kind is .Dir {
+                        if !is_skipped_dir_name(name) && name.byte(0) != '.' {
+                            walk_blood_dir(full, exclude_tests, mut out)
+                        }
+                    } else if std.text.ends_with(name, ".blood") {
+                        if !exclude_tests || !std.text.ends_with(name, "_tests.blood") {
+                            out.push(full)
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+}
+
+pub fn list_blood_files(dir: str, exclude_tests: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    walk_blood_dir(dir, exclude_tests, mut out)
+    out
+}
+
+pub fn has_flag(args: view Vec<str>, flag: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if ux_core.str_at(args, i) == flag { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn flag_value(args: view Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if ux_core.str_at(args, i) == flag && i + 1 < args.len() {
+            return .Some(ux_core.str_at(args, i + 1))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn positional_args(args: view Vec<str>, value_flags: view Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = ux_core.str_at(args, i)
+        if ux_core.vec_contains_str(value_flags, a) { i = i + 2; continue }
+        if a.len() >= 2 && a.byte(0) == '-' && a.byte(1) == '-' { i = i + 1; continue }
+        out.push(a)
+        i = i + 1
+    }
+    out
+}
+
+pub fn print_out(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    match try std.sys.Stdio.write_out(b.view_of()) { .Ok(_) => {}, .Err(_) => {} }
+}
+pub fn println_out(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str("${s}\n")
+    match try std.sys.Stdio.write_out(b.view_of()) { .Ok(_) => {}, .Err(_) => {} }
+}
+pub fn println_err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+pub fn find_repo_root(start_dir: str) -> str needs { std.sys.Fs } {
+    if file_exists(join_path(start_dir, "docs/spec.md")) { start_dir.clone() } else { "." }
+}
+
+pub fn json_str_field(s: str) -> str {
+    ux_core.json_escape_str(s)
+}
+
+pub fn json_opt_str(v: Option<str>) -> str {
+    match v { .Some(s) => json_str_field(s), .None => "null" }
+}

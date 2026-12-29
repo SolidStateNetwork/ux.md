@@ -1,0 +1,235 @@
+namespace ux_core
+
+// Canonical UX.md section parser (0..11), archetypes, route graph, and 4-state matrix.
+
+pub struct SectionSlice { pub num: u64, pub title: str, pub line_idx: u64, pub body: str }
+pub struct ArchetypeDef { pub id: str, pub purpose: str, pub cta: str, pub ascii: str }
+pub struct RouteRow { pub route: str, pub archetype: str, pub entry_trigger: str, pub primary_action: str, pub exit_fallback: str }
+pub struct StateRow { pub view_name: str, pub loading: str, pub empty: str, pub error: str, pub populated: str }
+pub struct ParsedSections {
+    pub slices: Vec<SectionSlice>,
+    pub found_nums: Vec<u64>,
+    pub archetypes: Vec<ArchetypeDef>,
+    pub routes: Vec<RouteRow>,
+    pub states: Vec<StateRow>,
+}
+
+pub fn canonical_section_title(num: u64) -> str {
+    if num == 0 { "0. Product & Domain Topology" }
+    else if num == 1 { "1. Spatial Architecture & App Shell" }
+    else if num == 2 { "2. Scroll, Viewport & Z-Index Contract" }
+    else if num == 3 { "3. Core Page Archetypes (Blueprints)" }
+    else if num == 4 { "4. Navigation, Route Graph & URL Persistence" }
+    else if num == 5 { "5. Overlay & Feedback Decision Matrix" }
+    else if num == 6 { "6. Mandatory View States (4-State Matrix)" }
+    else if num == 7 { "7. Mutation, Form & Permission Ergonomics" }
+    else if num == 8 { "8. Real-Data Stress, Density & Truncation" }
+    else if num == 9 { "9. Responsive Reflow & Input Choreography" }
+    else if num == 10 { "10. Mandatory Layout Primitives (Code Contract)" }
+    else { "11. Project Do's, Don'ts & Agent Prompt Guide" }
+}
+
+priv fn match_canonical_heading(trimmed: str) -> Option<u64> {
+    if !std.text.starts_with(trimmed, "## ") && !std.text.starts_with(trimmed, "##\t") {
+        return .None
+    }
+    let rest: str = std.text.trim_start(slice_str(trimmed, 2, std.text.len(trimmed)))
+    let end: u64 = 0
+    while end < std.text.len(rest) && is_digit_byte(std.text.byte(rest, end)) {
+        end = end + 1
+    }
+    if end == 0 || end >= std.text.len(rest) || std.text.byte(rest, end) != 46 {
+        return .None
+    }
+    let num_s: str = slice_str(rest, 0, end)
+    let num: u64 = try { std.text.parse_u64(num_s)? } catch { std.Malformed { .. } => 999, std.Overflow { .. } => 999 }
+    let title: str = std.text.trim_start(slice_str(rest, end + 1, std.text.len(rest)))
+    if num == 0 && contains_ci(title, "product") && contains_ci(title, "domain") { .Some(0) }
+    else if num == 1 && contains_ci(title, "spatial") && contains_ci(title, "shell") { .Some(1) }
+    else if num == 2 && contains_ci(title, "scroll") && contains_ci(title, "z-index") { .Some(2) }
+    else if num == 3 && contains_ci(title, "core page") && contains_ci(title, "archetypes") { .Some(3) }
+    else if num == 4 && contains_ci(title, "navigation") && contains_ci(title, "route") { .Some(4) }
+    else if num == 5 && contains_ci(title, "overlay") && contains_ci(title, "feedback") { .Some(5) }
+    else if num == 6 && contains_ci(title, "mandatory") && contains_ci(title, "view states") { .Some(6) }
+    else if num == 7 && contains_ci(title, "mutation") && contains_ci(title, "form") { .Some(7) }
+    else if num == 8 && contains_ci(title, "real-data") && contains_ci(title, "density") { .Some(8) }
+    else if num == 9 && contains_ci(title, "responsive") && contains_ci(title, "reflow") { .Some(9) }
+    else if num == 10 && contains_ci(title, "mandatory") && contains_ci(title, "layout primitives") { .Some(10) }
+    else if num == 11 && contains_ci(title, "project") && contains_ci(title, "agent prompt") { .Some(11) }
+    else { .None }
+}
+
+priv fn split_md_cells(line: str) -> Vec<str> {
+    let cells: Vec<str> = Vec.new()
+    let t: str = std.text.trim(line)
+    if !std.text.starts_with(t, "|") { return cells }
+    let end: u64 = std.text.len(t)
+    if end > 0 && std.text.byte(t, end - 1) == 124 { end = end - 1 }
+    let inner: str = slice_str(t, 1, end)
+    let parts: Vec<str> = std.text.split(inner, "|")
+    let i: u64 = 0
+    while i < parts.len() {
+        cells.push(std.text.trim(str_at(parts, i)))
+        i = i + 1
+    }
+    cells
+}
+
+priv fn is_table_sep(trimmed: str) -> bool {
+    if !std.text.starts_with(trimmed, "|") { return false }
+    let rest: str = std.text.trim_start(slice_str(trimmed, 1, std.text.len(trimmed)))
+    let r2: str = if std.text.starts_with(rest, ":") { slice_str(rest, 1, std.text.len(rest)) } else { rest }
+    std.text.starts_with(r2, "---")
+}
+
+priv fn parse_archetypes(sec3: str) -> Vec<ArchetypeDef> {
+    let out: Vec<ArchetypeDef> = Vec.new()
+    let lines: Vec<str> = split_lines_lf(sec3)
+    let in_fence: bool = false
+    let active: bool = false
+    let cur_id: str = ""
+    let cur_purpose: str = ""
+    let cur_cta: str = ""
+    let ascii_lines: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        let ln: str = str_at(lines, i)
+        let t: str = std.text.trim(ln)
+        if is_fence_line(t) {
+            in_fence = !in_fence
+        } else if in_fence && active {
+            ascii_lines.push(ln)
+        } else if !in_fence && std.text.starts_with(t, "### ") {
+            let h: str = std.text.trim_start(slice_str(t, 3, std.text.len(t)))
+            if starts_with_ci(h, "archetype:") {
+                if active {
+                    out.push(ArchetypeDef { id: cur_id, purpose: cur_purpose, cta: cur_cta, ascii: join_str_vec(ascii_lines, "\n") })
+                }
+                let raw_id: str = std.text.trim(slice_str(h, 10, std.text.len(h)))
+                let e: u64 = 0
+                while e < std.text.len(raw_id) && is_ident_byte(std.text.byte(raw_id, e)) { e = e + 1 }
+                cur_id = slice_str(raw_id, 0, e)
+                cur_purpose = ""
+                cur_cta = ""
+                ascii_lines = Vec.new()
+                active = std.text.len(cur_id) > 0
+            }
+        } else if active && contains_ci(t, "purpose") && std.text.contains(t, ":") {
+            let parts: Vec<str> = std.text.splitn(t, ":", 2)
+            if parts.len() == 2 { cur_purpose = std.text.trim(str_at(parts, 1)) }
+        } else if active && contains_ci(t, "primary cta") && std.text.contains(t, ":") {
+            let parts: Vec<str> = std.text.splitn(t, ":", 2)
+            if parts.len() == 2 { cur_cta = std.text.trim(str_at(parts, 1)) }
+        }
+        i = i + 1
+    }
+    if active {
+        out.push(ArchetypeDef { id: cur_id, purpose: cur_purpose, cta: cur_cta, ascii: join_str_vec(ascii_lines, "\n") })
+    }
+    out
+}
+
+priv fn parse_routes(sec4: str) -> Vec<RouteRow> {
+    let out: Vec<RouteRow> = Vec.new()
+    let lines: Vec<str> = split_lines_lf(sec4)
+    let in_fence: bool = false
+    let in_table: bool = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = std.text.trim(str_at(lines, i))
+        if is_fence_line(t) { in_fence = !in_fence; in_table = false }
+        else if !in_fence {
+            if std.text.starts_with(t, "|") {
+                let first_cells: Vec<str> = split_md_cells(t)
+                if !in_table {
+                    if first_cells.len() >= 1 && eq_ci(str_at(first_cells, 0), "route") { in_table = true }
+                } else if !is_table_sep(t) && first_cells.len() >= 5 {
+                    out.push(RouteRow {
+                        route: strip_backticks(str_at(first_cells, 0)),
+                        archetype: strip_backticks(str_at(first_cells, 1)),
+                        entry_trigger: strip_backticks(str_at(first_cells, 2)),
+                        primary_action: strip_backticks(str_at(first_cells, 3)),
+                        exit_fallback: strip_backticks(str_at(first_cells, 4)),
+                    })
+                }
+            } else { in_table = false }
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn parse_states(sec6: str) -> Vec<StateRow> {
+    let out: Vec<StateRow> = Vec.new()
+    let lines: Vec<str> = split_lines_lf(sec6)
+    let in_fence: bool = false
+    let in_table: bool = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = std.text.trim(str_at(lines, i))
+        if is_fence_line(t) { in_fence = !in_fence; in_table = false }
+        else if !in_fence {
+            if std.text.starts_with(t, "|") {
+                let cells: Vec<str> = split_md_cells(t)
+                if !in_table {
+                    if cells.len() >= 4 && starts_with_ci(str_at(cells, 0), "view") && contains_ci(t, "loading") && contains_ci(t, "empty") && contains_ci(t, "error") {
+                        in_table = true
+                    }
+                } else if !is_table_sep(t) && cells.len() >= 5 {
+                    out.push(StateRow {
+                        view_name: str_at(cells, 0), loading: str_at(cells, 1),
+                        empty: str_at(cells, 2), error: str_at(cells, 3), populated: str_at(cells, 4),
+                    })
+                }
+            } else { in_table = false }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn parse_sections(body: str) -> ParsedSections {
+    let lines: Vec<str> = split_lines_lf(body)
+    let starts_num: Vec<u64> = Vec.new()
+    let starts_idx: Vec<u64> = Vec.new()
+    let in_fence: bool = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = std.text.trim(str_at(lines, i))
+        if is_fence_line(t) { in_fence = !in_fence }
+        else if !in_fence {
+            match match_canonical_heading(t) {
+                .Some(n) => { starts_num.push(n); starts_idx.push(i) },
+                .None => {},
+            }
+        }
+        i = i + 1
+    }
+    let slices: Vec<SectionSlice> = Vec.new()
+    let found_nums: Vec<u64> = Vec.new()
+    let sec3: str = ""
+    let sec4: str = ""
+    let sec6: str = ""
+    let s: u64 = 0
+    while s < starts_num.len() {
+        let num: u64 = starts_num.get(s) ?? 999
+        let lo: u64 = starts_idx.get(s) ?? 0
+        let hi: u64 = if s + 1 < starts_idx.len() { starts_idx.get(s + 1) ?? lines.len() } else { lines.len() }
+        let blines: Vec<str> = Vec.new()
+        let k: u64 = lo
+        while k < hi { blines.push(str_at(lines, k)); k = k + 1 }
+        let btxt: str = join_str_vec(blines, "\n")
+        slices.push(SectionSlice { num: num, title: canonical_section_title(num), line_idx: lo, body: btxt.clone() })
+        found_nums.push(num)
+        if num == 3 { sec3 = btxt.clone() }
+        if num == 4 { sec4 = btxt.clone() }
+        if num == 6 { sec6 = btxt }
+        s = s + 1
+    }
+    ParsedSections {
+        slices: slices, found_nums: found_nums,
+        archetypes: parse_archetypes(sec3),
+        routes: parse_routes(sec4),
+        states: parse_states(sec6),
+    }
+}

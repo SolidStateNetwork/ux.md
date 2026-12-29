@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.visual_audit
+
+/// Viewport dimensions for visual audit plans.
+pub struct Viewport {
+    pub name: str,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Resolves comma-separated viewport names (`desktop,tablet,mobile`) into dimensions.
+pub fn parse_viewports(raw: str) -> Vec<Viewport> {
+    let out: Vec<Viewport> = Vec.new()
+    let parts = std.text.split(raw, ",")
+    let i = 0u64
+    while i < parts.len() {
+        let name = std.text.ascii_lower_str(std.text.trim(parts[i]))
+        if name == "desktop" {
+            out.push(Viewport { name: "desktop", width: 1440u64, height: 900u64 })
+        } else if name == "tablet" {
+            out.push(Viewport { name: "tablet", width: 768u64, height: 1024u64 })
+        } else if name == "mobile" {
+            out.push(Viewport { name: "mobile", width: 390u64, height: 844u64 })
+        }
+        i = i + 1
+    }
+    if out.len() == 0 {
+        out.push(Viewport { name: "desktop", width: 1440u64, height: 900u64 })
+    }
+    out
+}
+
+/// Formats a WCAG 2.1 contrast ratio check as text or JSON.
+pub fn format_contrast(fg: str, bg: str, as_json: bool) -> (bool, str) {
+    let ratio = ssn_core.contrast_ratio(fg, bg)
+    let aa_normal = ratio >= 4.5
+    let aa_large = ratio >= 3.0
+    let scaled = std.f64.round(ratio * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let r_str = if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+    if as_json {
+        let j = "{\"fg\":${ssn_tools.json_str(fg)},\"bg\":${ssn_tools.json_str(bg)},\"ratio\":${r_str},\"aaNormal\":${if aa_normal { "true" } else { "false" }},\"aaLarge\":${if aa_large { "true" } else { "false" }}}\n"
+        return (aa_normal, j)
+    }
+    (aa_normal, "Contrast ${fg} on ${bg}: ${r_str}:1 (AA normal=${if aa_normal { "pass" } else { "fail" }}, AA large=${if aa_large { "pass" } else { "fail" }})\n")
+}
+
+/// Formats an offline technical SEO report as text or JSON.
+pub fn format_seo(report: ssn_core.SeoReport, as_json: bool) -> str {
+    let b = std.text.Builder.new()
+    if as_json {
+        b.push_str("{\"ok\":"); b.push_str(if report.ok { "true" } else { "false" })
+        b.push_str(",\"score\":"); b.push_u64(report.score)
+        b.push_str(",\"issues\":[")
+        let i = 0u64
+        while i < report.issues.len() {
+            if i > 0 { b.push_str(",") }
+            let it = report.issues[i]
+            b.push_str("{\"rule\":"); b.push_str(ssn_tools.json_str(it.rule))
+            b.push_str(",\"detail\":"); b.push_str(ssn_tools.json_str(it.detail))
+            b.push_str("}")
+            i = i + 1
+        }
+        b.push_str("]}\n")
+        return b.finish()
+    }
+    b.push_str("SEO audit: score="); b.push_u64(report.score)
+    b.push_str(" issues="); b.push_u64(report.issues.len())
+    b.push_str("\n")
+    let i = 0u64
+    while i < report.issues.len() {
+        b.push_str("  - "); b.push_str(report.issues[i].rule)
+        b.push_str(": "); b.push_str(report.issues[i].detail)
+        b.push_str("\n")
+        i = i + 1
+    }
+    b.finish()
+}
+
+/// Renders a dry-run visual audit viewport plan.
+pub fn format_dry_run(sizes: Vec<Viewport>, as_json: bool) -> str {
+    let b = std.text.Builder.new()
+    if as_json {
+        b.push_str("{\"dryRun\":true,\"viewports\":[")
+        let i = 0u64
+        while i < sizes.len() {
+            if i > 0 { b.push_str(",") }
+            let v = sizes[i]
+            b.push_str("{\"name\":"); b.push_str(ssn_tools.json_str(v.name))
+            b.push_str(",\"width\":"); b.push_u64(v.width)
+            b.push_str(",\"height\":"); b.push_u64(v.height)
+            b.push_str("}")
+            i = i + 1
+        }
+        b.push_str("]}\n")
+        return b.finish()
+    }
+    b.push_str("Visual audit dry-run: ")
+    let i = 0u64
+    while i < sizes.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str("${sizes[i].name}(${sizes[i].width}x${sizes[i].height})")
+        i = i + 1
+    }
+    b.push_str("\n")
+    b.finish()
+}
+
+/// Entrypoint for `ssn_tools.visual_audit.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    let as_json = ssn_tools.has_flag(args, "--json")
+
+    if args.len() >= 2 && args[0] == "card" {
+        let title = args[1]
+        let subtitle = if args.len() >= 3 && !std.text.starts_with(args[2], "--") { args[2] } else { "" }
+        let out_path = match ssn_tools.flag_val(args, "--out") { .Some(p) => p, .None => "" }
+        let html_doc = ssn_core.render_showcase_card_html(title, subtitle)
+        if out_path != "" {
+            if !ssn_tools.write_ok(out_path, html_doc) {
+                ssn_tools.write_stderr("Cannot write card output: ${out_path}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+            ssn_tools.write_stdout("Wrote showcase card to ${out_path} (${html_doc.len()} bytes)\n")
+        } else {
+            ssn_tools.write_stdout(html_doc)
+        }
+        return
+    }
+
+    let ci = 0u64
+    while ci + 2 < args.len() {
+        if args[ci] == "--contrast" {
+            let (ok, msg) = format_contrast(args[ci + 1], args[ci + 2], as_json)
+            ssn_tools.write_stdout(msg)
+            if !ok { std.sys.Process.exit(1u8) }
+            return
+        }
+        ci = ci + 1
+    }
+
+    match ssn_tools.flag_val(args, "--seo") {
+        .Some(path) => {
+            match ssn_tools.read_opt(path) {
+                .None => {
+                    ssn_tools.write_stderr("Cannot read HTML file: ${path}")
+                    std.sys.Process.exit(1u8)
+                }
+                .Some(raw) => {
+                    let rep = ssn_core.evaluate_seo_html(raw)
+                    ssn_tools.write_stdout(format_seo(rep, as_json))
+                    if !rep.ok { std.sys.Process.exit(1u8) }
+                }
+            }
+            return
+        }
+        .None => {}
+    }
+
+    if ssn_tools.has_flag(args, "--dry-run") {
+        let sz_raw = match ssn_tools.flag_val(args, "--size") { .Some(s) => s, .None => "desktop,tablet,mobile" }
+        ssn_tools.write_stdout(format_dry_run(parse_viewports(sz_raw), as_json))
+        return
+    }
+
+    ssn_tools.write_stderr("Usage: visual_audit [--dry-run] [--size desktop,tablet,mobile] | --seo <file.html> | --contrast <fg> <bg> | card <title> <subtitle> --out <card.html>")
+    std.sys.Process.exit(2u8)
+}

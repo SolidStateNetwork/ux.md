@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools
+
+test "seam audit clean graph and format" {
+    let srcs: Vec<ssn_core.SourceFile> = Vec.new()
+    srcs.push(ssn_core.SourceFile { rel_path: "pkg/a/init.blood", content: "namespace a\npub fn x() -> u64 { 1u64 }\n" })
+    srcs.push(ssn_core.SourceFile { rel_path: "pkg/b/init.blood", content: "namespace b\nuse a.x\npub fn y() -> u64 { 2u64 }\n" })
+    let rep = ssn_core.audit_seam_graph(srcs, "")
+    assert rep.ok
+    assert rep.files_analyzed == 2u64
+    let txt = seam.format_report(rep, false, 0u64)
+    assert std.text.contains(txt, "Seam audit: files=2 edges=1 layers=unchecked errors=0")
+}
+
+test "repo_map format json and text" {
+    let ms: Vec<str> = Vec.new(); ms.push("workspace.blood")
+    let gs: Vec<str> = Vec.new(); gs.push("AGENTS.md")
+    let ws: Vec<str> = Vec.new()
+    let ss: Vec<str> = Vec.new(); ss.push(".agents/skills/ssn-dev")
+    let tr: Vec<str> = Vec.new(); tr.push("README.md")
+    let m = repo_map.RepoMap { root: ".", manifests: ms, governance: gs, workflows: ws, skills: ss, tree: tr }
+    let txt = repo_map.format_map(m, false)
+    assert std.text.contains(txt, "Repo map: manifests=1 governance=1 workflows=0 skills=1 files=1")
+    let js = repo_map.format_map(m, true)
+    assert std.text.contains(js, "\"workspace.blood\"")
+}
+
+test "diff_review flags do-not-edit high-risk and file-limit" {
+    let agents = "## 5. Dev profile\n- high-risk: `package.json`\n- do-not-edit: `.agents/hooks.json`\n- file-limit: `240`\n"
+    let changed: Vec<str> = Vec.new()
+    changed.push(".agents/hooks.json")
+    changed.push("package.json")
+    let counts: Vec<u64> = Vec.new()
+    counts.push(10u64)
+    counts.push(280u64)
+    let rep = diff_review.evaluate_changes(changed, agents, Vec.new(), counts, 240u64)
+    assert !rep.ok
+    assert rep.blast_radius == "low"
+    assert rep.findings.len() == 3u64
+}
+
+test "worktree extracts relative links and parses porcelain -z" {
+    let md = "See [Spec](docs/spec.md#top) and [Web](https://example.com) and ![Img](pic.png)\n```\n[Ign](missing.md)\n```\n"
+    let links = worktree.extract_relative_links(md)
+    assert links.len() == 1u64
+    assert links[0] == "docs/spec.md"
+    let raw_z = "worktree /tmp/wt\0HEAD abc123\0branch refs/heads/feat/x\0\0"
+    let wts = worktree.parse_worktrees_z(raw_z)
+    assert wts.len() == 1u64
+    assert wts[0].branch == "feat/x"
+}
+
+test "routing parses skill doc and evaluates corpus" {
+    let raw = "---\nname: ssn-dev\ndescription: Map repository topology, TDD red-green-refactor, diff blast-radius review\n---\n# ssn-dev\nWorktree merge-tree conflicts and L2 refactor.\n"
+    let doc = routing.parse_skill_doc("ssn-dev", raw)
+    assert doc.name == "ssn-dev"
+    let docs: Vec<ssn_core.SkillDoc> = Vec.new()
+    docs.push(doc)
+    let rep = ssn_core.evaluate_routing(docs, ssn_core.default_corpus(), 1.0)
+    assert rep.skills_indexed == 1u64
+    assert rep.evaluated == 2u64
+    assert rep.correct == 2u64
+    let txt = routing.format_report(rep, false)
+    assert std.text.contains(txt, "Routing eval: 2/2 top1=1.00 wrongLoads=0")
+}
+
+test "deps_ci audits toolchain git pin ffi and workflows" {
+    let fs: Vec<deps_ci.AuditFinding> = Vec.new()
+    deps_ci.audit_workspace_text("Workspace {\n  members: []\n}\n", mut fs)
+    deps_ci.audit_package_manifest("pkg/x/package.blood", "Dep { name: \"g\", source: .Git, url: \"https://example.com/g.git\" }\nDep { name: \"f\", allow_ffi: true }\n", mut fs)
+    deps_ci.audit_workflow_text(".github/workflows/ci.yml", "on: pull_request_target\npermissions:\n  contents: write\nsteps:\n  - uses: actions/checkout@v4\n  - run: echo github.event.pull_request.head.sha\n", mut fs)
+    assert fs.len() >= 5u64
+    let has_tc = false; let has_git = false; let has_ffi = false; let has_act = false; let has_prt = false
+    let i = 0u64
+    while i < fs.len() {
+        if fs[i].rule == "missing-toolchain-pin" { has_tc = true }
+        if fs[i].rule == "unpinned-git-dep" { has_git = true }
+        if fs[i].rule == "undocumented-ffi" { has_ffi = true }
+        if fs[i].rule == "unpinned-action" { has_act = true }
+        if fs[i].rule == "untrusted-pr-checkout" { has_prt = true }
+        i = i + 1
+    }
+    assert has_tc && has_git && has_ffi && has_act && has_prt
+}
+
+test "pr_merge ref encoder and check classifier" {
+    match pr_merge.encode_ref_path("feat/my branch+1") {
+        .Ok(enc) => { assert enc == "feat/my%20branch%2B1" }
+        .Err(_) => { assert false }
+    }
+    match pr_merge.encode_ref_path("feat/../bad") {
+        .Ok(_) => { assert false }
+        .Err(_) => { assert true }
+    }
+    let items: Vec<pr_merge.CheckItem> = Vec.new()
+    items.push(pr_merge.CheckItem { name: "build", status: "completed", conclusion: "success", state: "", is_status_context: false })
+    items.push(pr_merge.CheckItem { name: "lint", status: "", conclusion: "", state: "SUCCESS", is_status_context: true })
+    let s1 = pr_merge.classify_checks(items)
+    assert s1.state == "pass" && s1.passed.len() == 2u64
+    items.push(pr_merge.CheckItem { name: "ci", status: "in_progress", conclusion: "", state: "", is_status_context: false })
+    assert pr_merge.classify_checks(items).state == "pending"
+    items.push(pr_merge.CheckItem { name: "sec", status: "", conclusion: "", state: "FAILURE", is_status_context: true })
+    assert pr_merge.classify_checks(items).state == "fail"
+}
+
+test "canvas CSP loopback guard state and render" {
+    assert std.text.contains(canvas.OFFLINE_CSP, "default-src 'none'")
+    assert canvas.validate_loopback_request("127.0.0.1:8080", "http://localhost:8080", 8080u16).ok
+    assert !canvas.validate_loopback_request("evil.example:8080", "", 8080u16).ok
+    assert !canvas.validate_loopback_request("127.0.0.1:8080", "https://evil.example", 8080u16).ok
+    let st = canvas.new_state("ux.md")
+    canvas.add_annotation(mut st, "element", "h1", "Tighten spacing")
+    canvas.set_verdict(mut st, "approved")
+    assert st.revision == 3u64
+    let js = canvas.state_to_json(st)
+    assert std.text.contains(js, "\"approved\"")
+    let html_doc = ssn_core.render_diagram_html("# Demo\nA -> B : calls\n")
+    assert std.text.contains(html_doc, "<svg") && html_doc.len() < 35840u64
+}
+
+test "visual_audit viewports WCAG SEO and card" {
+    let vps = visual_audit.parse_viewports("desktop,tablet,mobile")
+    assert vps.len() == 3u64
+    let (ok, msg) = visual_audit.format_contrast("#FFFFFF", "#000000", false)
+    assert ok && std.text.contains(msg, "21.00:1")
+    let seo = ssn_core.evaluate_seo_html("<html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"description\" content=\"A clear and concise technical documentation summary exceeding fifty characters.\"><title>SolidStateNetwork Tooling</title></head><body><h1>Hello</h1></body></html>")
+    assert seo.ok && seo.score == 100u64
+    let card = ssn_core.render_showcase_card_html("UX.md", "Zero-dependency spec")
+    assert std.text.contains(card, "1600px") && std.text.contains(card, "UX.md")
+}

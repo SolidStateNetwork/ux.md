@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+pub const INSTALL_STATE_REL_PATH: str = ".agents/install-state.json"
+pub const INSTALL_STATE_SCHEMA: str = "ssn.install-state.v1"
+
+/// One managed file tracked inside `.agents/install-state.json`.
+pub struct ManagedFileEntry {
+    pub path: str,
+    pub digest: str,
+    pub ownership: str,
+}
+
+/// Parsed `.agents/install-state.json` receipt.
+pub struct InstallState {
+    pub schema_version: str,
+    pub updated_at: str,
+    pub harnesses: Vec<str>,
+    pub stacks: Vec<str>,
+    pub roles: Vec<str>,
+    pub files: Vec<ManagedFileEntry>,
+}
+
+/// Result of attempting to write a single managed harness file.
+pub struct WriteManagedResult {
+    pub written: bool,
+    pub skipped: bool,
+    pub status: str,
+    pub path: str,
+    pub digest: str,
+    pub ownership: str,
+}
+
+/// Result of checking managed files against the install receipt.
+pub struct DriftReport {
+    pub ok: bool,
+    pub drifted: Vec<str>,
+    pub missing: Vec<str>,
+}
+
+/// Normalizes and validates a repository-relative path (rejects traversal and absolutes).
+pub fn normalize_rel_path(rel_path: str) -> Result<str, str> {
+    let norm = std.text.trim(std.text.replace(rel_path, "\\", "/"))
+    while std.text.starts_with(norm, "./") { norm = ssn_core.slice_bytes(norm, 2u64, norm.len()) }
+    if norm == "" || std.text.starts_with(norm, "/") { return .Err(std.text.concat("Invalid repository-relative path: ", rel_path)) }
+    if norm.len() >= 2u64 && std.text.byte(norm, 1u64) == 58u8 && ssn_core.is_alpha(std.text.byte(norm, 0u64)) {
+        return .Err(std.text.concat("Invalid repository-relative path: ", rel_path))
+    }
+    let parts = std.text.split(norm, "/")
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p == "" || p == "." || p == ".." {
+            return .Err(std.text.concat("Invalid repository-relative path: ", rel_path))
+        }
+        i = i + 1u64
+    }
+    .Ok(norm)
+}
+
+/// Returns `true` if `rel` is a protected SSN governance source path.
+pub fn is_protected_repo_path(rel: str) -> bool {
+    let dirs = [".agents/agents", ".agents/stacks", ".agents/roles", ".agents/skills", ".ai"]
+    let i = 0u64
+    while i < dirs.len() {
+        if rel == dirs[i] || std.text.starts_with(rel, std.text.concat(dirs[i], "/")) { return true }
+        i = i + 1u64
+    }
+    let files: Vec<str> = [".agents/hooks.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "opencode.json",
+        ".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json", ".github/copilot-instructions.md",
+        ".cursor/rules/ssn-governance.mdc", ".cursor/rules/ssn-craft.mdc", "workspace.blood",
+        "package.lock", "README.md", "LICENSE"]
+    vec_has_str(files, rel)
+}
+
+/// Checks every path segment under `root` to refuse symbolic links.
+pub fn assert_no_symlink_chain(root: str, norm_rel: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cur = root.clone()
+    let parts = std.text.split(norm_rel, "/")
+    let i = 0u64
+    while i < parts.len() {
+        cur = join_path(cur, parts[i])
+        if !path_exists(cur) { break }
+        if is_symlink(cur) { return .Err(std.text.concat("Refusing symbolic link path: ", norm_rel)) }
+        i = i + 1u64
+    }
+    .Ok(join_path(root, norm_rel))
+}
+
+priv fn json_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match obj.get_view(key) {
+        .Some(v) => match v {
+            .List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    match items[i] { .Str { value } => out.push(value.clone()), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {} }
+                    i = i + 1u64
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Reads and parses `.agents/install-state.json`, returning `.None` if absent.
+pub fn read_install_state(root: str) -> Result<Option<InstallState>, str> needs { std.sys.Fs } {
+    let full = assert_no_symlink_chain(root, INSTALL_STATE_REL_PATH)?
+    if !path_exists(full) { return .Ok(.None) }
+    let raw = match read_text_safe(full, 1048576u64) { .Some(s) => s, .None => { return .Err("Malformed install receipt: unreadable") } }
+    let doc = match try std.json.Value.parse(raw) { .Ok(v) => v, .Err(_) => { return .Err("Malformed install receipt: invalid JSON") } }
+    let ver = match doc.get_view("schemaVersion") { .Some(v) => match v { .Str { value } => value.clone(), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => "" }, .None => "" }
+    if ver != INSTALL_STATE_SCHEMA { return .Err("Malformed install receipt: schemaVersion mismatch") }
+    let files: Vec<ManagedFileEntry> = Vec.new()
+    match doc.get_view("files") {
+        .Some(fv) => match fv {
+            .List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    let e = items[i]
+                    let ep = match e.get_view("path") { .Some(.Str { value }) => value.clone(), .Some(_) | .None => "" }
+                    let ed = match e.get_view("blake3") { .Some(.Str { value }) => value.clone(), .Some(_) | .None => "" }
+                    let eo = match e.get_view("ownership") { .Some(.Str { value }) => value.clone(), .Some(_) | .None => "managed" }
+                    if ep != "" && ed != "" { files.push(ManagedFileEntry { path: ep, digest: ed, ownership: eo }) }
+                    i = i + 1u64
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => { return .Err("Malformed install receipt: files must be array") },
+        },
+        .None => { return .Err("Malformed install receipt: missing files") },
+    }
+    let upd = match doc.get_view("updatedAt") { .Some(.Str { value }) => value.clone(), .Some(_) | .None => "" }
+    .Ok(.Some(InstallState {
+        schema_version: ver,
+        updated_at: upd,
+        harnesses: json_str_list(doc, "harnesses"),
+        stacks: json_str_list(doc, "stacks"),
+        roles: json_str_list(doc, "roles"),
+        files: files,
+    }))
+}
+
+priv fn push_json_str_arr(mut b: std.text.Builder, xs: Vec<str>) {
+    b.push_str("[")
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(ux_core.json_escape_str(xs[i]))
+        i = i + 1u64
+    }
+    b.push_str("]")
+}
+
+/// Persists `.agents/install-state.json` atomically.
+pub fn write_install_state(root: str, state: InstallState) -> Result<str, str> needs { std.sys.Fs } {
+    let full = assert_no_symlink_chain(root, INSTALL_STATE_REL_PATH)?
+    let b = std.text.Builder.new()
+    b.push_str("{\n  \"schemaVersion\": \""); b.push_str(INSTALL_STATE_SCHEMA)
+    b.push_str("\",\n  \"updatedAt\": "); b.push_str(ux_core.json_escape_str(state.updated_at))
+    b.push_str(",\n  \"harnesses\": "); push_json_str_arr(mut b, state.harnesses)
+    b.push_str(",\n  \"stacks\": "); push_json_str_arr(mut b, state.stacks)
+    b.push_str(",\n  \"roles\": "); push_json_str_arr(mut b, state.roles)
+    b.push_str(",\n  \"files\": [\n")
+    let i = 0u64
+    while i < state.files.len() {
+        let f = state.files[i]
+        b.push_str("    {\"path\": "); b.push_str(ux_core.json_escape_str(f.path))
+        b.push_str(", \"blake3\": \""); b.push_str(f.digest)
+        b.push_str("\", \"ownership\": \""); b.push_str(f.ownership); b.push_str("\"}")
+        if i + 1u64 < state.files.len() { b.push_str(",") }
+        b.push_str("\n")
+        i = i + 1u64
+    }
+    b.push_str("  ]\n}\n")
+    let out = b.finish()
+    if !write_text_atomic(full, out) { return .Err("Failed to write install-state.json") }
+    .Ok(out)
+}
+
+/// Looks up a previous managed entry digest by relative path.
+pub fn lookup_prev_entry(prev: Vec<ManagedFileEntry>, norm_rel: str) -> Option<ManagedFileEntry> {
+    let i = 0u64
+    while i < prev.len() {
+        if prev[i].path == norm_rel { return .Some(ManagedFileEntry { path: prev[i].path.clone(), digest: prev[i].digest.clone(), ownership: prev[i].ownership.clone() }) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Writes a managed generated file, respecting user edits unless `force` is `true`.
+pub fn write_managed_file(root: str, rel_path: str, content: str, prev: Vec<ManagedFileEntry>, force: bool, ownership: str) -> Result<WriteManagedResult, str> needs { std.sys.Fs } {
+    let norm = normalize_rel_path(rel_path)?
+    if is_protected_repo_path(norm) { return .Err(std.text.concat("Refusing to overwrite protected SSN source path: ", norm)) }
+    let full = assert_no_symlink_chain(root, norm)?
+    let next_hash = blake3_hex(content)
+    let prev_opt = lookup_prev_entry(prev, norm)
+    if !path_exists(full) {
+        if !write_text_atomic(full, content) { return .Err(std.text.concat("Failed writing ", norm)) }
+        return .Ok(WriteManagedResult { written: true, skipped: false, status: "created", path: norm, digest: next_hash, ownership: ownership.clone() })
+    }
+    let cur = read_text_safe(full, 2097152u64) ?? ""
+    let cur_hash = blake3_hex(cur)
+    let owned_unchanged = match prev_opt { .Some(p) => p.digest == cur_hash, .None => false }
+    if !force && !owned_unchanged {
+        return .Ok(WriteManagedResult { written: false, skipped: true, status: "skipped-user-edited", path: norm, digest: cur_hash, ownership: ownership.clone() })
+    }
+    let own = match prev_opt { .Some(p) => p.ownership, .None => ownership.clone() }
+    if cur_hash == next_hash {
+        return .Ok(WriteManagedResult { written: false, skipped: false, status: "unchanged", path: norm, digest: next_hash, ownership: own })
+    }
+    if !write_text_atomic(full, content) { return .Err(std.text.concat("Failed writing ", norm)) }
+    .Ok(WriteManagedResult { written: true, skipped: false, status: "updated", path: norm, digest: next_hash, ownership: own })
+}
+
+/// Checks all files tracked in `.agents/install-state.json` for missing or drifted digests.
+pub fn check_managed_drift(root: str) -> DriftReport needs { std.sys.Fs } {
+    let drifted: Vec<str> = Vec.new()
+    let missing: Vec<str> = Vec.new()
+    let st_opt = match read_install_state(root) { .Ok(v) => v, .Err(e) => { drifted.push(e); return DriftReport { ok: false, drifted: drifted, missing: missing } } }
+    let state = match st_opt { .Some(s) => s, .None => { return DriftReport { ok: true, drifted: drifted, missing: missing } } }
+    let i = 0u64
+    while i < state.files.len() {
+        let e = state.files[i]
+        let full = join_path(root, e.path)
+        if !path_exists(full) { missing.push(e.path.clone()) }
+        else if is_symlink(full) || !is_regular_file(full) { drifted.push(e.path.clone()) }
+        else {
+            let cur = read_text_safe(full, 2097152u64) ?? ""
+            if blake3_hex(cur) != e.digest { drifted.push(e.path.clone()) }
+        }
+        i = i + 1u64
+    }
+    DriftReport { ok: drifted.len() == 0u64 && missing.len() == 0u64, drifted: drifted, missing: missing }
+}

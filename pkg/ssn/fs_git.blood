@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Captured result from an argv-only child process invocation.
+pub struct CmdOutput {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Result of safely walking a directory tree without following symlinks.
+pub struct WalkResult {
+    pub files: Vec<str>,
+    pub symlinks: Vec<str>,
+}
+
+/// Checks whether a directory name is skipped for mode: 0 = root, 1 = sovereignty, 2 = inner.
+pub fn is_ignored_dir(name: str, mode: u8) -> bool {
+    if name == ".git" || name == "node_modules" || name == "__pycache__" { return true }
+    if mode == 2u8 { return false }
+    if name == "dist" || name == "build" || name == "target" || name == ".blood-db"
+        || name == ".local" || name == ".venv" || name == "shots" { return true }
+    if mode == 0u8 {
+        return name == ".claude" || name == ".codex" || name == ".opencode" || name == ".cursor"
+            || name == ".github" || name == ".vscode" || name == ".agents" || name == ".ai"
+    }
+    false
+}
+
+priv fn ascii_lower_u8(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+/// Returns the lowercase file extension including leading dot, or `""` if none.
+pub fn file_ext_lower(p: str) -> str {
+    let base = ssn_core.posix_basename(p)
+    let i = base.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if std.text.byte(base, i) == 46u8 {
+            if i == 0u64 { return "" }
+            let out = std.text.Builder.new()
+            let j = i
+            while j < base.len() { out.push_byte(ascii_lower_u8(std.text.byte(base, j))); j = j + 1u64 }
+            return out.finish()
+        }
+    }
+    ""
+}
+
+/// Converts a single byte to two lowercase hexadecimal characters.
+pub fn hex_byte(b: u8) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.text.Builder.new()
+    out.push_byte(std.text.byte(hex, (b >> 4u8).to_u64()))
+    out.push_byte(std.text.byte(hex, (b & 15u8).to_u64()))
+    out.finish()
+}
+
+/// Computes a 64-character lowercase hex BLAKE3 digest of UTF-8 text.
+pub fn blake3_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.hash.blake3(bytes.view_of())
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < 32u64 { out.push_str(hex_byte(digest[i])); i = i + 1u64 }
+    out.finish()
+}
+
+/// Formats a Unix `Timestamp` as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn iso_timestamp(ts: std.time.Timestamp) -> str {
+    let total_secs = if ts.ns < 0 { 0i64 } else { ts.ns / 1_000_000_000i64 }
+    let days = total_secs / 86400i64
+    let sod = total_secs % 86400i64
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = (if m <= 2u64 { y + 1i64 } else { y }).to_u64()
+    let b = std.text.Builder.new()
+    push_pad4(mut b, year); b.push_str("-"); push_pad2(mut b, m); b.push_str("-"); push_pad2(mut b, d); b.push_str("T")
+    push_pad2(mut b, (sod / 3600i64).to_u64()); b.push_str(":"); push_pad2(mut b, ((sod % 3600i64) / 60i64).to_u64()); b.push_str(":"); push_pad2(mut b, (sod % 60i64).to_u64()); b.push_str("Z")
+    b.finish()
+}
+
+priv fn push_pad2(mut b: std.text.Builder, n: u64) { if n < 10u64 { b.push_str("0") }; b.push_u64(n) }
+priv fn push_pad4(mut b: std.text.Builder, n: u64) { if n < 1000u64 { b.push_str("0") }; if n < 100u64 { b.push_str("0") }; push_pad2(mut b, n) }
+
+/// Returns the current ISO UTC timestamp using the `Clock` capability.
+pub fn now_iso() -> str needs { std.sys.Clock } { iso_timestamp(std.sys.Clock.wall()) }
+
+/// Resolves the current working directory via `std.sys.Fs.resolve(".")`.
+pub fn resolve_cwd() -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+}
+
+/// Joins a base directory and relative path cleanly with forward slashes.
+pub fn join_path(base: str, rel: str) -> str {
+    if rel == "" { return base.clone() }
+    if std.text.starts_with(rel, "/") || base == "" || base == "." { return rel.clone() }
+    if std.text.ends_with(base, "/") { return std.text.concat(base, rel) }
+    std.text.concat(base, std.text.concat("/", rel))
+}
+
+/// Returns `true` if `full_path` exists and is a symbolic link (`lstat`).
+pub fn is_symlink(full_path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(full_path)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns `true` if `full_path` exists and is a regular file (not a symlink).
+pub fn is_regular_file(full_path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(full_path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns `true` if `full_path` exists and is a directory (not a symlink).
+pub fn is_real_dir(full_path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(full_path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Returns `true` if any entry stands at `full_path` (including symlinks).
+pub fn path_exists(full_path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(full_path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Safely reads a regular UTF-8 file without following symlinks, bounded by `max_bytes`.
+pub fn read_text_safe(full_path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if !is_regular_file(full_path) { return .None }
+    try { .Some(std.sys.Fs.read_regular_bounded_nofollow(full_path, max_bytes)?.to_str()?) }
+    catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Atomically writes UTF-8 text after ensuring parent directories exist.
+pub fn write_text_atomic(full_path: str, content: str) -> bool needs { std.sys.Fs } {
+    let dir = ssn_core.posix_dirname(full_path)
+    if dir != "" && dir != "." && dir != "/" {
+        let _mk = try std.sys.Fs.make_dir_all(dir)
+        if _mk is .Err(_) { return false }
+    }
+    let bytes = std.bytes.of_str(content)
+    let res = try std.sys.Fs.write_atomic(full_path, bytes.view_of())
+    res is .Ok(_)
+}
+
+/// Walks `root/start_rel` recursively without following symbolic links.
+pub fn walk_tree(root: str, start_rel: str, mode: u8) -> WalkResult needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    let symlinks: Vec<str> = Vec.new()
+    walk_rec(root, start_rel, mode, mut files, mut symlinks)
+    WalkResult { files: files, symlinks: symlinks }
+}
+
+priv fn walk_rec(root: str, rel_dir: str, mode: u8, mut files: Vec<str>, mut symlinks: Vec<str>) needs { std.sys.Fs } {
+    let full_dir = join_path(root, rel_dir)
+    if is_symlink(full_dir) {
+        if rel_dir != "" { symlinks.push(rel_dir.clone()) }
+        return
+    }
+    let entries = try { std.sys.Fs.list(full_dir)? } catch { std.sys.IoError { .. } => { return } }
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if !is_ignored_dir(name, mode) {
+            let rel = if rel_dir == "" { name.clone() } else { std.text.concat(rel_dir, std.text.concat("/", name)) }
+            let full = join_path(root, rel)
+            let kind = try { std.sys.Fs.lstat(full)?.kind } catch { std.sys.IoError { .. } => .Other }
+            match kind {
+                .Symlink => symlinks.push(rel),
+                .Dir => walk_rec(root, rel, mode, mut files, mut symlinks),
+                .File => files.push(rel),
+                .Other => {},
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Runs a program with an explicit argv array (zero shell interpolation).
+pub fn run_cmd(program: str, args: Vec<str>, cwd: str) -> CmdOutput needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let code = match out.status {
+            .Code { code } => code,
+            .Signal { number } => 128u8 + number,
+            .Unknown => 1u8,
+        }
+        CmdOutput { ok: code == 0u8, exit_code: code, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.IoError { .. } => CmdOutput { ok: false, exit_code: 127u8, stdout: "", stderr: "process launch failed" },
+    }
+}
+
+/// Runs `git` inside `root` with an explicit argv array.
+pub fn run_git(root: str, args: Vec<str>) -> CmdOutput needs { std.sys.Process } {
+    run_cmd("git", args, root)
+}
+
+/// Returns `true` if `xs` contains `target`.
+pub fn vec_has_str(xs: Vec<str>, target: str) -> bool {
+    let i = 0u64
+    while i < xs.len() { if xs[i] == target { return true }; i = i + 1u64 }
+    false
+}

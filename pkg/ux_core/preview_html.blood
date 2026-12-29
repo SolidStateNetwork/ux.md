@@ -1,0 +1,227 @@
+namespace ux_core
+
+// Standalone offline interactive HTML wireframe and breakpoint simulator renderer.
+
+pub struct ZLayerEntry {
+    pub key: str,
+    pub value: u64,
+}
+
+pub struct PreviewModel {
+    pub config: UxConfig,
+    pub z_layers: Vec<ZLayerEntry>,
+    pub archetypes: Vec<ArchetypeDef>,
+    pub route_rows: Vec<RouteRow>,
+    pub state_rows: Vec<StateRow>,
+    pub errors: u64,
+    pub warnings: u64,
+}
+
+pub fn esc_html(s: str) -> str {
+    html.escape_attr(s)
+}
+
+pub fn build_preview_model(raw: str, has_sibling_design_md: bool) -> PreviewModel {
+    let fm: FrontmatterResult = parse_frontmatter(raw)
+    let parsed: ParsedSections = parse_sections(fm.body)
+    let val: DocValidation = validate_document(raw, has_sibling_design_md)
+    let zs: view ZIndexScale = fm.config.z_index_scale
+    let z_layers: Vec<ZLayerEntry> = Vec.new()
+    z_layers.push(ZLayerEntry { key: "base", value: zs.base })
+    z_layers.push(ZLayerEntry { key: "sticky", value: zs.sticky })
+    z_layers.push(ZLayerEntry { key: "navigation", value: zs.navigation })
+    z_layers.push(ZLayerEntry { key: "drawer", value: zs.drawer })
+    z_layers.push(ZLayerEntry { key: "modal", value: zs.modal })
+    z_layers.push(ZLayerEntry { key: "popover", value: zs.popover })
+    z_layers.push(ZLayerEntry { key: "toast", value: zs.toast })
+    z_layers.push(ZLayerEntry { key: "tooltip", value: zs.tooltip })
+    PreviewModel {
+        config: fm.config,
+        z_layers: z_layers,
+        archetypes: parsed.archetypes,
+        route_rows: parsed.routes,
+        state_rows: parsed.states,
+        errors: count_errors(val),
+        warnings: count_warnings(val),
+    }
+}
+
+priv fn append_preview_header(mut b: std.bytes.Bytes, m: view PreviewModel) {
+    let cfg: view UxConfig = m.config
+    let pass: bool = m.errors == 0
+    b.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\" />\n")
+    b.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n")
+    b.push_str("<title>UX.md Blueprint Preview: ")
+    b.push_str(esc_html(cfg.project))
+    b.push_str("</title>\n<style>")
+    b.push_str(preview_styles_css())
+    b.push_str("</style>\n</head>\n<body>\n<div class=\"container\">\n<header class=\"top-header\">\n<div class=\"title-group\">\n<h1>")
+    b.push_str(esc_html(cfg.project))
+    b.push_str("</h1>\n<div class=\"meta-pills\">\n<span class=\"pill\">profile: ")
+    b.push_str(esc_html(cfg.platform_profile))
+    b.push_str("</span>\n<span class=\"pill\">archetype: ")
+    b.push_str(esc_html(cfg.archetype))
+    b.push_str("</span>\n<span class=\"pill\">scroll: ")
+    b.push_str(esc_html(cfg.scroll_owner))
+    b.push_str("</span>\n<span class=\"pill\">tokens: ")
+    b.push_str(esc_html(cfg.token_source))
+    b.push_str("</span>\n<span class=\"pill\">modal &lt;= ")
+    b.push_u64(cfg.thresholds.modal_max_fields)
+    b.push_str(" fields</span>\n<span class=\"pill\">skeleton &gt;= ")
+    b.push_u64(cfg.thresholds.no_spinner_below_ms)
+    b.push_str("ms</span>\n<span class=\"pill\">touch &gt;= ")
+    b.push_u64(cfg.thresholds.min_touch_target_px)
+    b.push_str("px</span>\n</div>\n</div>\n<div class=\"header-actions\">\n<span class=\"pill ")
+    b.push_str(if pass { "pill-pass" } else { "pill-fail" })
+    b.push_str("\">Linter: ")
+    b.push_str(if pass { "PASS" } else { "FAIL" })
+    b.push_str(" (")
+    b.push_u64(m.errors)
+    b.push_str(" errors, ")
+    b.push_u64(m.warnings)
+    b.push_str(" warnings)</span>\n<button type=\"button\" id=\"theme-toggle\" class=\"theme-btn\" aria-pressed=\"false\" aria-label=\"Switch color theme\">Theme: Dark</button>\n</div>\n</header>\n")
+}
+
+priv fn append_preview_shell(mut b: std.bytes.Bytes, m: view PreviewModel) {
+    let sb: view ShellBudget = m.config.shell_budget
+    let total: u64 = sb.left_nav_px + sb.right_panel_px + sb.outer_padding_px + sb.content_min_px
+    b.push_str("<section class=\"card\" aria-labelledby=\"shell-heading\">\n<h2 id=\"shell-heading\"><span>1. Interactive App Shell &amp; Viewport Budget Simulator</span>")
+    b.push_str("<div class=\"bp-controls\" role=\"group\" aria-label=\"Viewport breakpoint switcher\">")
+    b.push_str("<button type=\"button\" class=\"bp-btn\" data-target=\"desktop\" aria-pressed=\"true\">Desktop (")
+    b.push_u64(sb.desktop_viewport)
+    b.push_str("px)</button>")
+    b.push_str("<button type=\"button\" class=\"bp-btn\" data-target=\"tablet\" aria-pressed=\"false\">Tablet (768px)</button>")
+    b.push_str("<button type=\"button\" class=\"bp-btn\" data-target=\"mobile\" aria-pressed=\"false\">Mobile (375px)</button></div></h2>\n")
+    b.push_str("<div class=\"shell-stage-wrapper\"><div id=\"shell-readout\" class=\"shell-readout\">Desktop Budget (")
+    b.push_u64(sb.desktop_viewport)
+    b.push_str("px): Left Nav ")
+    b.push_u64(sb.left_nav_px)
+    b.push_str("px + Right Panel ")
+    b.push_u64(sb.right_panel_px)
+    b.push_str("px + Outer Padding ")
+    b.push_u64(sb.outer_padding_px)
+    b.push_str("px + Min Content ")
+    b.push_u64(sb.content_min_px)
+    b.push_str("px = ")
+    b.push_u64(total)
+    b.push_str("px</div>\n<div id=\"shell-frame\" class=\"shell-wireframe\" data-bp=\"desktop\"><nav class=\"shell-nav\" aria-label=\"Simulated app navigation\"><strong id=\"nav-label\">Navigation (")
+    b.push_u64(sb.left_nav_px)
+    b.push_str("px)</strong><span>z-index: 20</span></nav><div class=\"shell-main\"><div class=\"shell-header-box\"><span>&lt;PageHeader&gt; (sticky z-10)</span><span>[Primary CTA]</span></div>")
+    b.push_str("<div class=\"shell-content-box\"><strong>&lt;PageSection&gt; + &lt;DataStateBoundary&gt;</strong><span>scroll_owner: ")
+    b.push_str(esc_html(m.config.scroll_owner))
+    b.push_str(" | CLS = 0 reservation</span><span>4 mandatory states: Loading (Skeleton) | Empty (CTA) | Error (In-place Retry) | Populated</span></div></div></div></div></section>\n")
+}
+
+priv fn append_preview_tables(mut b: std.bytes.Bytes, m: view PreviewModel) {
+    b.push_str("<section class=\"card\"><h2>2. Core Page Archetypes (")
+    b.push_u64(m.archetypes.len())
+    b.push_str(")</h2><div class=\"grid-cards\">\n")
+    let ai: u64 = 0
+    while ai < m.archetypes.len() {
+        match m.archetypes.get_view(ai) {
+            .Some(a) => {
+                b.push_str("<article class=\"arch-card\"><h3>Archetype: ")
+                b.push_str(esc_html(a.id))
+                b.push_str("</h3><p>")
+                b.push_str(esc_html(a.purpose))
+                b.push_str("</p><p><strong>Primary CTA:</strong> ")
+                b.push_str(esc_html(a.cta))
+                b.push_str("</p>")
+                if std.text.len(a.ascii) > 0 {
+                    b.push_str("<pre class=\"ascii-box\">")
+                    b.push_str(esc_html(a.ascii))
+                    b.push_str("</pre>")
+                }
+                b.push_str("</article>\n")
+            },
+            .None => {},
+        }
+        ai = ai + 1
+    }
+    b.push_str("</div></section>\n<section class=\"card\"><h2>3. Route Reachability Graph (")
+    b.push_u64(m.route_rows.len())
+    b.push_str(" Routes)</h2><div class=\"table-wrap\"><table><thead><tr><th>Route</th><th>Archetype</th><th>Entry Trigger</th><th>Primary Action</th><th>Exit / Cancel Fallback</th></tr></thead><tbody>\n")
+    let ri: u64 = 0
+    while ri < m.route_rows.len() {
+        match m.route_rows.get_view(ri) {
+            .Some(r) => {
+                b.push_str("<tr><td>"); b.push_str(esc_html(r.route)); b.push_str("</td><td>"); b.push_str(esc_html(r.archetype))
+                b.push_str("</td><td>"); b.push_str(esc_html(r.entry_trigger)); b.push_str("</td><td>"); b.push_str(esc_html(r.primary_action))
+                b.push_str("</td><td>"); b.push_str(esc_html(r.exit_fallback)); b.push_str("</td></tr>\n")
+            },
+            .None => {},
+        }
+        ri = ri + 1
+    }
+    b.push_str("</tbody></table></div></section>\n<section class=\"card\"><h2>4. Mandatory 4-State View Matrix</h2><div class=\"table-wrap\"><table><thead><tr><th>View / Component</th><th>Loading</th><th>Empty</th><th>Error</th><th>Populated</th></tr></thead><tbody>\n")
+    let si: u64 = 0
+    while si < m.state_rows.len() {
+        match m.state_rows.get_view(si) {
+            .Some(s) => {
+                b.push_str("<tr><td>"); b.push_str(esc_html(s.view_name)); b.push_str("</td><td>"); b.push_str(esc_html(s.loading))
+                b.push_str("</td><td>"); b.push_str(esc_html(s.empty)); b.push_str("</td><td>"); b.push_str(esc_html(s.error))
+                b.push_str("</td><td>"); b.push_str(esc_html(s.populated)); b.push_str("</td></tr>\n")
+            },
+            .None => {},
+        }
+        si = si + 1
+    }
+    b.push_str("</tbody></table></div></section>\n<section class=\"card\"><h2>5. Monotonic Z-Index Elevation Contract</h2><div class=\"z-stack\">\n")
+    let zi: u64 = 0
+    while zi < m.z_layers.len() {
+        match m.z_layers.get_view(zi) {
+            .Some(z) => {
+                b.push_str("<div class=\"z-item\"><span>"); b.push_str(esc_html(z.key))
+                b.push_str("</span><span class=\"z-val\">"); b.push_u64(z.value); b.push_str("</span></div>\n")
+            },
+            .None => {},
+        }
+        zi = zi + 1
+    }
+    b.push_str("</div></section>\n")
+}
+
+priv fn append_preview_script(mut b: std.bytes.Bytes, m: view PreviewModel) {
+    let sb: view ShellBudget = m.config.shell_budget
+    let total: u64 = sb.left_nav_px + sb.right_panel_px + sb.outer_padding_px + sb.content_min_px
+    b.push_str("<footer class=\"site-footer\"><span>Generated by UX.md v1.0 Preview Engine (Offline)</span><span>SolidStateNetwork/ux.md</span></footer>\n</div>\n<script>\n")
+    b.push_str("const buttons = document.querySelectorAll('.bp-btn'); const frame = document.getElementById('shell-frame'); ")
+    b.push_str("const readout = document.getElementById('shell-readout'); const navLabel = document.getElementById('nav-label'); ")
+    b.push_str("const themeBtn = document.getElementById('theme-toggle');\n")
+    b.push_str("const descriptions = { desktop: 'Desktop Budget (")
+    b.push_u64(sb.desktop_viewport)
+    b.push_str("px): Left Nav ")
+    b.push_u64(sb.left_nav_px)
+    b.push_str("px + Right Panel ")
+    b.push_u64(sb.right_panel_px)
+    b.push_str("px + Outer Padding ")
+    b.push_u64(sb.outer_padding_px)
+    b.push_str("px + Min Content ")
+    b.push_u64(sb.content_min_px)
+    b.push_str("px = ")
+    b.push_u64(total)
+    b.push_str("px', tablet: 'Tablet Budget (768px): Left Nav collapsed into 260px off-canvas Sheet', mobile: 'Mobile Budget (375px): Bottom Bar (56px); Touch targets >= ")
+    b.push_u64(m.config.thresholds.min_touch_target_px)
+    b.push_str("px' };\n")
+    b.push_str("const navLabels = { desktop: 'Navigation (")
+    b.push_u64(sb.left_nav_px)
+    b.push_str("px)', tablet: '[Menu] Sheet Nav', mobile: 'Bottom Bar (56px)' };\n")
+    b.push_str("buttons.forEach((btn) => { btn.addEventListener('click', () => { const target = btn.getAttribute('data-target'); ")
+    b.push_str("buttons.forEach((x) => x.setAttribute('aria-pressed', String(x === btn))); frame.setAttribute('data-bp', target); ")
+    b.push_str("readout.textContent = descriptions[target]; navLabel.textContent = navLabels[target]; }); });\n")
+    b.push_str("themeBtn.addEventListener('click', () => { const isLight = document.documentElement.getAttribute('data-theme') === 'light'; ")
+    b.push_str("if (isLight) { document.documentElement.removeAttribute('data-theme'); themeBtn.setAttribute('aria-pressed', 'false'); themeBtn.textContent = 'Theme: Dark'; } ")
+    b.push_str("else { document.documentElement.setAttribute('data-theme', 'light'); themeBtn.setAttribute('aria-pressed', 'true'); themeBtn.textContent = 'Theme: Light'; } });\n")
+    b.push_str("</script>\n</body>\n</html>\n")
+}
+
+pub fn render_preview_html(model: view PreviewModel) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_preview_header(mut b, model)
+    b.push_str("<main style=\"display: flex; flex-direction: column; gap: 24px;\">\n")
+    append_preview_shell(mut b, model)
+    append_preview_tables(mut b, model)
+    b.push_str("</main>\n")
+    append_preview_script(mut b, model)
+    b.into_str_lossy()
+}

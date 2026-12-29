@@ -1,0 +1,11 @@
+---
+description: "SolidStateNetwork craft rules for purposeful UI hierarchy, plain copy, WCAG accessibility, responsive reflow, and clean code comments."
+globs: ["**/*"]
+alwaysApply: true
+---
+Enforce SolidStateNetwork craft standards during implementation across UI, prose, accessibility, layout, and code comments:
+
+1. **UI & Visual Hierarchy**: Follow `.agents/skills/ssn-design/SKILL.md` (`DESIGN.md` v2 `L1`–`L4` color roles) and `.agents/skills/ssn-ux/SKILL.md` (`UX.md` v1 4-state view matrix: `Loading`, `Empty`, `Error`, `Populated` via `DataStateBoundary`). Never invent fake metrics, placeholder testimonials, or decorative gradients detached from product tokens.
+2. **Copy & Documentation**: Write direct, factual, plain English. Avoid marketing superlatives, vague filler phrases, and unverified claims.
+3. **Accessibility & Responsive Reflow**: Enforce semantic landmarks, visible keyboard focus rings, WCAG 2.1 AA contrast (`4.5:1` body text, `3:1` UI controls), `44x44px` minimum touch targets, `prefers-reduced-motion` support, and zero horizontal overflow down to `320px` viewports (verified via `.agents/skills/ssn-visual-audit/SKILL.md`).
+4. **Code Comments**: Keep Blood code self-explanatory with `//` and `///` comments only (never block comments); write comments only for non-obvious invariants, ownership boundaries, or architectural rationale.

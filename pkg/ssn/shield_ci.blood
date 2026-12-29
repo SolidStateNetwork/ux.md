@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+priv fn is_sha40_hex(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    let i = 0u64
+    while i < 40u64 {
+        if !ssn_core.is_hex(std.text.byte(s, i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn line_grants_write(trimmed: str) -> bool {
+    if std.text.starts_with(trimmed, "permissions:") && contains_ci(trimmed, "write-all") { return true }
+    let scopes = ["contents:", "issues:", "pull-requests:", "actions:", "checks:",
+        "deployments:", "discussions:", "id-token:", "packages:", "pages:", "security-events:", "statuses:"]
+    let i = 0u64
+    while i < scopes.len() {
+        if std.text.starts_with(trimmed, scopes[i]) {
+            let rest = std.text.trim(ssn_core.slice_bytes(trimmed, scopes[i].len(), trimmed.len()))
+            if rest == "write" { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Audits `.github/workflows/*.yml` for SHA pinning, untrusted PR checkout, and token scope.
+pub fn audit_github_workflows(root: str) -> AuditResult needs { std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let wf_dir = join_path(root, ".github/workflows")
+    if !is_real_dir(wf_dir) { return AuditResult { errors: errors, warnings: warnings } }
+    let entries = try { std.sys.Fs.list(wf_dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let ei = 0u64
+    while ei < entries.len() {
+        let name = entries[ei].name.clone()
+        let ext = file_ext_lower(name)
+        if ext == ".yml" || ext == ".yaml" {
+            let label = std.text.concat(".github/workflows/", name)
+            match read_text_safe(join_path(wf_dir, name), 524288u64) {
+                .None => errors.push(std.text.concat(label, ": unreadable or symbolic link")),
+                .Some(src) => {
+                    let lines = ssn_core.split_lines_lf(src)
+                    let has_priv_trigger = false
+                    let has_untrusted_head = false
+                    let has_write = false
+                    let has_checkout = false
+                    let has_persist_false = false
+                    let in_jobs = false
+                    let top_id_token_write = false
+                    let li = 0u64
+                    while li < lines.len() {
+                        let ln = lines[li]
+                        let tr = std.text.trim(ln)
+                        if tr == "jobs:" && !std.text.starts_with(ln, " ") { in_jobs = true }
+                        if std.text.starts_with(tr, "pull_request_target:") || std.text.starts_with(tr, "workflow_run:")
+                            || (std.text.starts_with(tr, "on:") && (std.text.contains(tr, "pull_request_target") || std.text.contains(tr, "workflow_run"))) {
+                            has_priv_trigger = true
+                        }
+                        if std.text.contains(tr, "github.event.pull_request.head")
+                            || std.text.contains(tr, "github.event.workflow_run.head_")
+                            || std.text.contains(tr, "github.event.workflow_run.pull_requests")
+                            || (std.text.starts_with(tr, "ref:") && std.text.contains(tr, "refs/") && std.text.contains(tr, "pull/")) {
+                            has_untrusted_head = true
+                        }
+                        if line_grants_write(tr) {
+                            has_write = true
+                            if !in_jobs && std.text.starts_with(tr, "id-token:") { top_id_token_write = true }
+                        }
+                        if std.text.contains(tr, "uses:") {
+                            let idx = match ssn_core.find_from_opt(tr, "uses:", 0u64) { .Some(k) => k + 5u64, .None => tr.len() }
+                            let raw_ref = std.text.trim(ssn_core.slice_bytes(tr, idx, tr.len()))
+                            let stripped = std.text.replace(std.text.replace(raw_ref, "\"", ""), "'", "")
+                            let cut = match ssn_core.find_from_opt(stripped, "#", 0u64) { .Some(k) => ssn_core.slice_bytes(stripped, 0u64, k), .None => stripped }
+                            let act = std.text.trim(cut)
+                            if std.text.contains(act, "/") && !std.text.starts_with(act, "./") {
+                                if contains_ci(act, "actions/checkout@") { has_checkout = true }
+                                match ssn_core.find_from_opt(act, "@", 0u64) {
+                                    .Some(at) => {
+                                        let ver = ssn_core.slice_bytes(act, at + 1u64, act.len())
+                                        if !is_sha40_hex(ver) {
+                                            errors.push(std.text.concat(label, std.text.concat(": unpinned GitHub Action ", act)))
+                                        }
+                                    },
+                                    .None => errors.push(std.text.concat(label, std.text.concat(": unpinned GitHub Action ", act))),
+                                }
+                            }
+                        }
+                        if std.text.starts_with(tr, "persist-credentials:") && contains_ci(tr, "false") {
+                            has_persist_false = true
+                        }
+                        if (std.text.contains(tr, "npm ci") || std.text.contains(tr, "pnpm install") || std.text.contains(tr, "bun install"))
+                            && !std.text.contains(tr, "--ignore-scripts") {
+                            errors.push(std.text.concat(label, ": package install in CI must pass --ignore-scripts"))
+                        }
+                        li = li + 1u64
+                    }
+                    if has_priv_trigger && has_untrusted_head {
+                        errors.push(std.text.concat(label, ": untrusted PR head checkout in privileged workflow trigger"))
+                    }
+                    if has_write && has_checkout && !has_persist_false {
+                        errors.push(std.text.concat(label, ": write-permission workflow must set persist-credentials: false on checkout"))
+                    }
+                    if top_id_token_write {
+                        errors.push(std.text.concat(label, ": id-token: write must be job-scoped"))
+                    }
+                },
+            }
+        }
+        ei = ei + 1u64
+    }
+    AuditResult { errors: errors, warnings: warnings }
+}

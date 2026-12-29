@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Errors and warnings returned by a Shield governance audit.
+pub struct AuditResult {
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+/// Constructs an empty passing `AuditResult`.
+pub fn empty_audit() -> AuditResult {
+    AuditResult { errors: Vec.new(), warnings: Vec.new() }
+}
+
+/// Checks whether `hay` contains `needle` case-insensitively.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    std.text.contains(std.text.ascii_lower_str(hay), std.text.ascii_lower_str(needle))
+}
+
+priv fn is_forbidden_legacy_ext(ext: str) -> bool {
+    ext == ".mjs" || ext == ".js" || ext == ".ts" || ext == ".tsx"
+        || ext == ".py" || ext == ".rs" || ext == ".go"
+}
+
+priv fn check_root_license(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let txt = match read_text_safe(join_path(root, "LICENSE"), 524288u64) {
+        .Some(s) => s,
+        .None => { errors.push("Missing mandatory LICENSE: LICENSE"); return },
+    }
+    let is_gpl3 = std.text.contains(txt, "GNU GENERAL PUBLIC LICENSE")
+        && std.text.contains(txt, "Version 3") && std.text.contains(txt, "29 June 2007")
+    if !is_gpl3 && (!std.text.contains(txt, "MIT") || !std.text.contains(txt, "SolidStateNetwork")) {
+        errors.push("LICENSE must declare MIT (SolidStateNetwork) or GNU GPL-3.0")
+    }
+    let lines = ssn_core.split_lines_lf(txt)
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        if contains_ci(ln, "copyright (c)") && !std.text.contains(ln, "SolidStateNetwork")
+            && !(is_gpl3 && std.text.contains(ln, "Free Software Foundation")) {
+            errors.push(std.text.concat("Third-party copyright in LICENSE: ", std.text.trim(ln)))
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn check_skill_license(full_path: str, rel_label: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let txt = match read_text_safe(full_path, 262144u64) {
+        .Some(s) => s,
+        .None => { errors.push(std.text.concat("Missing mandatory LICENSE: ", rel_label)); return },
+    }
+    if !std.text.contains(txt, "MIT") || !std.text.contains(txt, "SolidStateNetwork") {
+        errors.push(std.text.concat("LICENSE must declare MIT and SolidStateNetwork: ", rel_label))
+    }
+    let lines = ssn_core.split_lines_lf(txt)
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        if contains_ci(ln, "copyright (c)") && !std.text.contains(ln, "SolidStateNetwork") {
+            errors.push(std.text.concat("Third-party copyright in ", std.text.concat(rel_label, std.text.concat(": ", std.text.trim(ln)))))
+        }
+        i = i + 1u64
+    }
+}
+
+/// Checks text for forbidden external CDN hosts or third-party package references.
+pub fn has_external_cdn_ref(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let d1 = std.text.concat("jsd", "elivr.net")
+    let d2 = std.text.concat("unp", "kg.com")
+    let d3 = std.text.concat("es", "m.sh")
+    let d4 = std.text.concat("cdn", "js.cloudflare.com")
+    let d5 = std.text.concat("get", "design.md")
+    let d6 = std.text.concat("shad", "cn.io")
+    let d7 = std.text.concat("@ups", std.text.concat("tash/", std.text.concat("con", "text7")))
+    std.text.contains(low, d1) || std.text.contains(low, d2) || std.text.contains(low, d3)
+        || std.text.contains(low, d4) || std.text.contains(low, d5) || std.text.contains(low, d6)
+        || std.text.contains(low, d7)
+}
+
+priv fn forbidden_legacy_files() -> Vec<str> {
+    let runner = std.text.concat("n", "px")
+    let out: Vec<str> = Vec.new()
+    out.push(std.text.concat("skills", "-lock.json"))
+    out.push(std.text.concat("package", ".json"))
+    out.push(std.text.concat("package", "-lock.json"))
+    out.push(std.text.concat(".cursor/rules/", std.text.concat("anti", "slop.mdc")))
+    out.push(std.text.concat(".agents/mcp/", std.text.concat(runner, "-stdio.mjs")))
+    out
+}
+
+/// Audits repository sovereignty: licenses, skill manifests, legacy files, and CDN refs.
+pub fn audit_sovereignty(root: str) -> AuditResult needs { std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let legacy = forbidden_legacy_files()
+    let li = 0u64
+    while li < legacy.len() {
+        let rel = legacy[li]
+        if path_exists(join_path(root, rel)) {
+            errors.push(std.text.concat("Forbidden legacy external file present: ", rel))
+        }
+        li = li + 1u64
+    }
+    check_root_license(root, mut errors)
+
+    let skills_root = join_path(root, ".agents/skills")
+    if is_real_dir(skills_root) {
+        let entries = try { std.sys.Fs.list(skills_root)? } catch { std.sys.IoError { .. } => Vec.new() }
+        let i = 0u64
+        while i < entries.len() {
+            let name = entries[i].name.clone()
+            let skill_dir = join_path(skills_root, name)
+            if !std.text.starts_with(name, ".") && is_real_dir(skill_dir) {
+                let rel_dir = std.text.concat(".agents/skills/", name)
+                check_skill_license(join_path(skill_dir, "LICENSE"), std.text.concat(rel_dir, "/LICENSE"), mut errors)
+                match read_text_safe(join_path(skill_dir, "SKILL.md"), 524288u64) {
+                    .None => errors.push(std.text.concat("Missing skill entrypoint: ", std.text.concat(rel_dir, "/SKILL.md"))),
+                    .Some(md) => {
+                        let fm = ssn_core.parse_frontmatter_strict(md)
+                        let fi = 0u64
+                        while fi < fm.errors.len() {
+                            errors.push(std.text.concat(rel_dir, std.text.concat("/SKILL.md: ", fm.errors[fi])))
+                            fi = fi + 1u64
+                        }
+                        if (ssn_core.fm_get(fm, "name") ?? "") != name {
+                            errors.push(std.text.concat(rel_dir, std.text.concat("/SKILL.md: frontmatter name must match ", name)))
+                        }
+                        if (ssn_core.fm_get(fm, "description") ?? "") == "" {
+                            errors.push(std.text.concat(rel_dir, "/SKILL.md: missing description"))
+                        }
+                        if (ssn_core.fm_get(fm, "license") ?? "") != "MIT" {
+                            errors.push(std.text.concat(rel_dir, "/SKILL.md: license must be MIT"))
+                        }
+                    },
+                }
+            }
+            i = i + 1u64
+        }
+    }
+
+    let walk = walk_tree(root, "", 1u8)
+    let wi = 0u64
+    while wi < walk.files.len() {
+        let rel = walk.files[wi]
+        let ext = file_ext_lower(rel)
+        if is_forbidden_legacy_ext(ext) {
+            errors.push(std.text.concat("Forbidden leftover non-Blood source file: ", rel))
+        }
+        if rel != "pkg/ssn/shield_config.blood" && rel != ".env" && ext != ".png" && ext != ".wasm" && ext != ".sqlite" {
+            match read_text_safe(join_path(root, rel), 1048576u64) {
+                .Some(txt) => {
+                    if has_external_cdn_ref(txt) {
+                        errors.push(std.text.concat("External CDN or third-party package reference in ", rel))
+                    }
+                },
+                .None => {},
+            }
+        }
+        wi = wi + 1u64
+    }
+    AuditResult { errors: errors, warnings: warnings }
+}

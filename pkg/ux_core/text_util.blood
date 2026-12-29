@@ -1,0 +1,198 @@
+namespace ux_core
+
+// Shared pure string, byte, formatting, and list helpers for ux_core.
+
+pub fn is_ws_byte(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+pub fn is_digit_byte(b: u8) -> bool { b >= 48 && b <= 57 }
+pub fn is_alpha_byte(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+pub fn is_word_byte(b: u8) -> bool { is_alpha_byte(b) || is_digit_byte(b) || b == 95 }
+pub fn is_ident_byte(b: u8) -> bool { is_word_byte(b) || b == 45 }
+pub fn lower_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+pub fn slice_str(s: str, from: u64, to: u64) -> str {
+    let n: u64 = std.text.len(s)
+    let a: u64 = if from > n { n } else { from }
+    let b: u64 = if to > n { n } else { to }
+    if a >= b { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = a
+    while i < b { out.push_byte(std.text.byte(s, i)); i = i + 1 }
+    out.into_str_lossy()
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let n: u64 = std.text.len(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n { out.push_byte(lower_byte(std.text.byte(s, i))); i = i + 1 }
+    out.into_str_lossy()
+}
+
+pub fn eq_ci(a: str, b: str) -> bool {
+    let na: u64 = std.text.len(a)
+    if na != std.text.len(b) { return false }
+    let i: u64 = 0
+    while i < na {
+        if lower_byte(std.text.byte(a, i)) != lower_byte(std.text.byte(b, i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    let np: u64 = std.text.len(prefix)
+    if np > std.text.len(s) { return false }
+    let i: u64 = 0
+    while i < np {
+        if lower_byte(std.text.byte(s, i)) != lower_byte(std.text.byte(prefix, i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn find_ci(s: str, needle: str, from: u64) -> Option<u64> {
+    let ns: u64 = std.text.len(s)
+    let nn: u64 = std.text.len(needle)
+    if nn == 0 { return .Some(from) }
+    if nn > ns { return .None }
+    let limit: u64 = ns - nn
+    let i: u64 = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < nn {
+            if lower_byte(std.text.byte(s, i + j)) != lower_byte(std.text.byte(needle, j)) { ok = false; break }
+            j = j + 1
+        }
+        if ok { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn contains_ci(s: str, needle: str) -> bool {
+    match find_ci(s, needle, 0) { .Some(_) => true, .None => false }
+}
+
+pub fn u64_to_str(x: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u64(x)
+    out.into_str_lossy()
+}
+
+pub fn opt_u64_json(v: Option<u64>) -> str {
+    match v { .Some(x) => u64_to_str(x), .None => "null" }
+}
+
+pub fn strip_quotes(s: str) -> str {
+    let t: str = std.text.trim(s)
+    let n: u64 = std.text.len(t)
+    if n >= 2 {
+        let first: u8 = std.text.byte(t, 0)
+        let last: u8 = std.text.byte(t, n - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return std.text.trim(slice_str(t, 1, n - 1))
+        }
+    }
+    t
+}
+
+pub fn strip_backticks(s: str) -> str {
+    std.text.trim(std.text.replace(s, "`", ""))
+}
+
+pub fn str_at(xs: view Vec<str>, i: u64) -> str {
+    xs.get(i) ?? ""
+}
+
+pub fn vec_contains_str(xs: view Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if str_at(xs, i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn vec_push_unique(mut xs: Vec<str>, item: str) {
+    if !vec_contains_str(xs, item) {
+        xs.push(item.clone())
+    }
+}
+
+pub fn split_lines_lf(s: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let n: u64 = std.text.len(s)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(s, i) == 10 {
+            let end: u64 = i
+            if end > start && std.text.byte(s, end - 1) == 13 {
+                end = end - 1
+            }
+            lines.push(slice_str(s, start, end))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let end: u64 = n
+    if end > start && std.text.byte(s, end - 1) == 13 {
+        end = end - 1
+    }
+    lines.push(slice_str(s, start, end))
+    lines
+}
+
+pub fn is_fence_line(trimmed: str) -> bool {
+    std.text.starts_with(trimmed, "```") || std.text.starts_with(trimmed, "~~~")
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34)
+    let n: u64 = std.text.len(s)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = std.text.byte(s, i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.push_byte(34)
+    out.into_str_lossy()
+}
+
+pub fn is_placeholder_cell(val: str, allow_question: bool) -> bool {
+    let t: str = std.text.trim(val)
+    if std.text.len(t) == 0 {
+        return true
+    }
+    eq_ci(t, "tbd") || eq_ci(t, "todo") || eq_ci(t, "none") || eq_ci(t, "n/a") || t == "-" || (allow_question && t == "?")
+}
+
+pub fn join_str_vec(xs: view Vec<str>, sep: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 {
+            out.push_str(sep)
+        }
+        out.push_str(str_at(xs, i))
+        i = i + 1
+    }
+    out.into_str_lossy()
+}

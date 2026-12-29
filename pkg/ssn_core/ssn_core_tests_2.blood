@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+test "roles normalization and contract validation" {
+    let roles = match (try normalize_roles("dev, arch, secops, dev")) {
+        .Ok(r) => r,
+        .Err(_) => Vec.new(),
+    }
+    assert roles.len() == 3 && roles[0] == "developer" && roles[1] == "architect" && roles[2] == "pentest"
+
+    let bad = try normalize_roles("wizard")
+    match bad {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+
+    assert required_headings_for_role("founder").len() == 7
+    let roe_ok = "---\nengagement_id: ENG-1\nnot_before_utc: 2026-01-01T00:00:00Z\nnot_after_utc: 2026-01-02T00:00:00Z\nallowed_hosts: [\"example.com\"]\nallowed_cidrs: []\nallowed_ports: [443]\nallowed_methods: [\"GET\"]\nmax_rps: 5\n---\n## 1. Authorization & Engagement Window\n## 2. In-Scope Targets & Allowed Methods\n## 3. Out-of-Scope & Forbidden Boundaries\n## 4. Differential Evidence & Verification Rules\n"
+    assert validate_role_contract_doc("pentest", roe_ok, ".ai/06-roe-scope.md").len() == 0
+
+    let roe_bad = "---\nengagement_id: \"\"\nnot_before_utc: bad\nmax_rps: 0\n---\n## 1. Authorization & Engagement Window\n"
+    assert validate_role_contract_doc("pentest", roe_bad, ".ai/06-roe-scope.md").len() >= 6
+}
+
+test "shell guard blocks git bypasses destructive rm and protects configs" {
+    let segs = split_shell_commands("echo 'a && b' && git status # trailing comment")
+    assert segs.len() == 2 && segs[0].len() == 2 && segs[1].len() == 2
+
+    let home = "/home/user"
+    assert inspect_shell_command("git commit --no-verify -m x", "/ws", home).is_some()
+    assert inspect_shell_command("git commit -nm x", "/ws", home).is_some()
+    assert inspect_shell_command("env FOO=1 sudo git -c core.hooksPath=/tmp reset --hard", "/ws", home).is_some()
+    assert inspect_shell_command("sh -c \"git clean -fd\"", "/ws", home).is_some()
+    assert inspect_shell_command("git push --force origin main", "/ws", home).is_some()
+    assert inspect_shell_command("git push --force", "/ws", home).is_some()
+    assert inspect_shell_command("rm -rf /", "/ws", home).is_some()
+    assert inspect_shell_command("rm -rf $$HOME", "/ws", home).is_some()
+    assert inspect_shell_command("rm -rf .", "/ws", home).is_some()
+    assert inspect_shell_command("rm -rf /ws", "/ws", home).is_some()
+    assert inspect_shell_command("git status && git diff", "/ws", home).is_none()
+    assert inspect_shell_command("rm -rf /ws/build", "/ws", home).is_none()
+
+    assert is_protected_config_name("workspace.blood")
+    assert is_protected_config_name(".eslintrc.json")
+    assert is_protected_config_name("eslint.config.mjs")
+    assert !is_protected_config_name("README.md")
+}
+
+test "seam graph detects tarjan cycle and layer violations" {
+    assert glob_match("pkg/ssn_core/*.blood", "pkg/ssn_core/init.blood")
+    assert glob_match("pkg/**/*.blood", "pkg/a/b/c.blood")
+    assert !glob_match("pkg/ux/*.blood", "pkg/ssn/init.blood")
+
+    let files = Vec.new()
+    files.push(SourceFile { rel_path: "pkg/a/init.blood", content: "namespace a\nuse b.foo\npub fn x() {}\n" })
+    files.push(SourceFile { rel_path: "pkg/b/init.blood", content: "namespace b\nuse a.bar\npub fn y() {}\n" })
+    let bb = "## Layer & Entrypoint Rules\n| Layer | Globs | Allowed | Entrypoint |\n| --- | --- | --- | --- |\n| core | `pkg/a/*.blood` | none | `pkg/a/init.blood` |\n| app | `pkg/b/*.blood` | core | `pkg/b/init.blood` |\n"
+    let rep = audit_seam_graph(files, bb)
+    assert !rep.ok && rep.layer_rules_status == "violated" && rep.errors.len() >= 2
+}
+
+test "routing_core evaluates bm25f + ngram rrf over bundled skill corpus" {
+    let corpus = default_corpus()
+    assert corpus.len() == 16
+
+    let docs = Vec.new()
+    docs.push(SkillDoc { name: "ssn-dev", description: "Map repository topology TDD red-green-refactor diff blast-radius worktree merge-tree brownfield onboarding", headings: "TDD Plan Worktree", body: "architecture seam audit refactor" })
+    docs.push(SkillDoc { name: "ssn-ship", description: "Poll GitHub CheckRun StatusContext squash merge PR rebase pull request CI bounded retries ship branch", headings: "Ship PR", body: "branch cleanup merge" })
+    docs.push(SkillDoc { name: "ssn-security", description: "Audit package lockfile dependencies GitHub Actions pull_request_target workflow pinning authentication cryptography property-based tests", headings: "Security Audit", body: "input validation" })
+    docs.push(SkillDoc { name: "ssn-design", description: "17-section DESIGN.md v2 visual token specification L1-L4 color tiers typography scale spacing radius elevation contrast", headings: "Design Tokens", body: "clean UI copy rules" })
+    docs.push(SkillDoc { name: "ssn-ux", description: "12-section UX.md v1 structural spec route graph 4-state view matrix loading empty error populated responsive breakpoint reflow", headings: "UX Spec", body: "layout primitives" })
+    docs.push(SkillDoc { name: "ssn-visual-audit", description: "headless Chrome CDP visual layout audit WCAG contrast ratio technical SEO snapshot multi-viewport screenshots 2x showcase card Playwright", headings: "Visual Audit", body: "viewport geometry" })
+    docs.push(SkillDoc { name: "ssn-canvas", description: "offline loopback annotation server review HTML mockups Shadow-DOM comments human verdict UX.md preview canvas localhost SSE live reload", headings: "Canvas Server", body: "diagram svg" })
+    docs.push(SkillDoc { name: "ssn-docs", description: "Rewrite README.md CLI tool repository archetype verified commands plain English sync documentation flags remove hype copy", headings: "README Docs", body: "relative links" })
+
+    let report = evaluate_routing(docs, corpus, 0.90)
+    assert report.ok && report.correct == 16 && report.wrong_loads == 0 && report.skipped == 0
+}
+
+test "wcag contrast seo evaluation card id and offline diagram html" {
+    assert contrast_ratio("#000000", "#FFFFFF") == 21.0
+    assert contrast_ratio("#ffffff", "#ffffff") == 1.0
+    assert sanitize_card_id(" ../Bad  Card!! ", "fallback") == "Bad-Card"
+    assert sanitize_card_id("...", "fallback") == "fallback"
+
+    let good_html = "<!doctype html><html lang=\"en\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"description\" content=\"A clear, concise offline technical specification verifying WCAG contrast and layout geometry.\"><title>SolidStateNetwork UX Spec</title></head><body><h1>UX Specification</h1></body></html>"
+    let seo_ok = evaluate_seo_html(good_html)
+    assert seo_ok.ok && seo_ok.score == 100
+
+    let bad_seo = evaluate_seo_html("<html><head><title>Hi</title><meta name=\"robots\" content=\"noindex\"></head><body><h1>A</h1><h1>B</h1></body></html>")
+    assert !bad_seo.ok && bad_seo.score < 100
+
+    let card = render_showcase_card_html("UX <Audit>", "Offline & Safe")
+    assert std.text.contains(card, "UX &lt;Audit&gt;") && !std.text.contains(card, "https://")
+
+    let diag = render_diagram_html("@title Pipeline\nClient -> CLI : run\nCLI -> Core : validate")
+    assert diag.len() < 35840u64 && std.text.contains(diag, "<svg") && !std.text.contains(diag, "https://")
+}

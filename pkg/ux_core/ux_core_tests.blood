@@ -1,0 +1,184 @@
+namespace ux_core
+
+// Comprehensive unit tests for pure ux_core package.
+
+priv fn has_rule(v: view DocValidation, rule: str) -> bool {
+    let i: u64 = 0
+    while i < v.findings.len() {
+        match v.findings.get_view(i) {
+            .Some(f) => { if f.rule == rule { return true } },
+            .None => {},
+        }
+        i = i + 1
+    }
+    false
+}
+
+test "all 5 archetypes and 8 presets validate cleanly with zero errors and warnings" {
+    let archs: Vec<str> = valid_archetypes()
+    assert archs.len() == 5
+    let i: u64 = 0
+    while i < archs.len() {
+        let a: str = str_at(archs, i)
+        assert is_valid_archetype(a)
+        let doc: str = build_archetype_spec(a, "Test Workspace", "web-app", "standalone")
+        let v: DocValidation = validate_document(doc, false)
+        assert count_errors(v) == 0
+        assert count_warnings(v) == 0
+        assert v.sections_found.len() == 12
+        i = i + 1
+    }
+    let ps: Vec<PresetInfo> = all_presets()
+    assert ps.len() == 8
+    let j: u64 = 0
+    while j < ps.len() {
+        match ps.get_view(j) {
+            .Some(p) => {
+                assert lookup_preset(p.name).is_some()
+                let doc: str = build_archetype_spec(p.archetype, p.default_project, "web-app", "DESIGN.md")
+                let v: DocValidation = validate_document(doc, true)
+                assert count_errors(v) == 0
+                assert count_warnings(v) == 0
+            },
+            .None => { assert false },
+        }
+        j = j + 1
+    }
+    assert !is_valid_archetype("unknown-archetype")
+    assert lookup_preset("nonexistent").is_none()
+    assert std.text.contains(list_presets_text(), "linear")
+    assert std.text.contains(list_presets_text(), "vercel-console")
+}
+
+test "frontmatter extraction and missing/duplicate YAML detection" {
+    let doc: str = build_archetype_spec("developer-tool", "Edge Console", "web-app", "DESIGN.md")
+    let fm: FrontmatterResult = parse_frontmatter(doc)
+    assert fm.has_frontmatter
+    assert fm.missing_keys.len() == 0
+    assert fm.missing_z_keys.len() == 0
+    assert fm.yaml_error.is_none()
+    assert fm.config.project == "Edge Console"
+    assert fm.config.archetype == "developer-tool"
+    assert extract_fm_str(fm.raw_yaml, "project", "fallback") == "Edge Console"
+    assert extract_fm_u64(fm.raw_yaml, "left_nav_px", 0) == 240
+
+    let no_fm: DocValidation = validate_document("# No frontmatter\n", false)
+    assert has_rule(no_fm, "missing-frontmatter")
+    assert has_rule(no_fm, "missing-sections")
+
+    let dup_yaml: str = "---\nspec_version: \"1.0\"\nproject: \"A\"\nproject: \"B\"\n---\n"
+    let dup_res: FrontmatterResult = parse_frontmatter(dup_yaml)
+    assert dup_res.yaml_error.is_some()
+}
+
+test "doc rules catch overflow, z-index collision, section order, and design-md mismatch" {
+    let base: str = build_archetype_spec("b2b-saas-workspace", "Demo", "web-app", "standalone")
+    let mismatch: DocValidation = validate_document(base, true)
+    assert has_rule(mismatch, "design-md-mismatch")
+
+    let overflow: str = std.text.replace(
+        std.text.replace(base, "left_nav_px: 240", "left_nav_px: 800"),
+        "below_px: 1024",
+        "below_px: 768",
+    )
+    let ov_val: DocValidation = validate_document(overflow, false)
+    assert has_rule(ov_val, "viewport-overflow")
+
+    let z_bad: str = std.text.replace(base, "modal: 40", "modal: 20")
+    let zv: DocValidation = validate_document(z_bad, false)
+    assert has_rule(zv, "z-index-collision")
+
+    let bad_order: str = std.text.replace(base, "## 0. Product & Domain Topology", "## 2. Scroll, Viewport & Z-Index Contract")
+    let ov2: DocValidation = validate_document(bad_order, false)
+    assert has_rule(ov2, "section-order")
+}
+
+test "doc rules catch archetype, route, state matrix, and vague prose rules" {
+    let base: str = build_archetype_spec("b2b-saas-workspace", "Demo", "web-app", "standalone")
+
+    let orphan: str = std.text.replace(base, "### Archetype: FocusedForm", "### Archetype: UnusedExtra")
+    let orph_v: DocValidation = validate_document(orphan, false)
+    assert has_rule(orph_v, "broken-route-ref")
+    assert has_rule(orph_v, "orphaned-archetype")
+
+    let dead: str = std.text.replace(base, "Clear active filters", "TBD")
+    let dv: DocValidation = validate_document(dead, false)
+    assert has_rule(dv, "dead-end-flow")
+
+    let no_arch: str = std.text.replace(base, "### Archetype:", "### Layout:")
+    assert has_rule(validate_document(no_arch, false), "missing-archetypes")
+
+    let bad_state: str = std.text.replace(base, "10 shimmer rows (`40px` height each) matching column widths (`CLS = 0`)", "N/A")
+    assert has_rule(validate_document(bad_state, false), "incomplete-state-matrix")
+
+    let query_ok: str = std.text.concat(base, "\nExample URL: `?status=todo`\n")
+    assert !has_rule(validate_document(query_ok, false), "vague-prose")
+
+    let todo_bad: str = std.text.concat(base, "\nTODO: finish panel\n")
+    assert has_rule(validate_document(todo_bad, false), "vague-prose")
+    let tbd_bad: str = std.text.concat(base, "\nTBD Finish later\n")
+    assert has_rule(validate_document(tbd_bad, false), "vague-prose")
+
+    let vague_warn: str = std.text.concat(base, "\nWe use modals for small forms and a clean and modern layout.\n")
+    let vw: DocValidation = validate_document(vague_warn, false)
+    assert has_rule(vw, "vague-prose")
+    assert count_warnings(vw) >= 2
+}
+
+test "scaffold generator emits 5 pure blood files with zero tsx or css" {
+    let cfg: UxConfig = default_ux_config()
+    let files: Vec<GeneratedFile> = generate_scaffold_files(cfg)
+    assert files.len() == 5
+    let expected: [str; 5] = ["ux_tokens.blood", "app_shell.blood", "page_header.blood", "page_section.blood", "data_state_boundary.blood"]
+    let i: u64 = 0
+    while i < files.len() {
+        match files.get_view(i) {
+            .Some(f) => {
+                assert f.name == expected[i]
+                assert !std.text.contains(f.name, ".tsx")
+                assert !std.text.contains(f.name, ".css")
+                assert std.text.starts_with(f.content, "namespace ux\n")
+                assert !std.text.contains(f.content, "let mut ")
+                assert !std.text.contains(f.content, "/*")
+                if i == 1 { assert std.text.contains(f.content, "resolve_viewport") }
+                if i == 4 { assert std.text.contains(f.content, "cell_fallback") }
+            },
+            .None => { assert false },
+        }
+        i = i + 1
+    }
+}
+
+test "preview HTML escapes content and contains zero external CDN URLs" {
+    let doc: str = build_archetype_spec("ai-chat-canvas", "A <B> & \"C\"", "web-app", "standalone")
+    let model: PreviewModel = build_preview_model(doc, false)
+    let out: str = render_preview_html(model)
+    assert std.text.contains(out, "<!DOCTYPE html>")
+    assert std.text.contains(out, "A &lt;B&gt; &amp; &quot;C&quot;")
+    assert std.text.contains(out, "prefers-reduced-motion")
+    assert std.text.contains(out, "44px")
+    assert std.text.contains(out, "data-bp=\"desktop\"")
+    assert std.text.contains(out, "data-target=\"mobile\"")
+    assert !std.text.contains(out, "https://")
+    assert !std.text.contains(out, "http://")
+}
+
+test "diff detects added/removed routes, archetypes, budget and threshold regressions" {
+    let before: str = build_archetype_spec("b2b-saas-workspace", "App", "web-app", "standalone")
+    let after1: str = std.text.replace(before, "left_nav_px: 240", "left_nav_px: 260")
+    let after2: str = std.text.replace(after1, "modal_max_fields: 4", "modal_max_fields: 6")
+    let after3: str = std.text.replace(after2, "| `/settings` | `FocusedForm` | Sidebar `Settings` link | Save configuration changes | Discard edits and return to `/` |", "| `/billing` | `FocusedForm` | Sidebar `Billing` link | Update card | Return to `/` |")
+    let d: UxDiff = diff_documents(before, after3)
+    assert d.routes_added.len() == 1
+    assert str_at(d.routes_added, 0) == "/billing"
+    assert d.routes_removed.len() == 1
+    assert str_at(d.routes_removed, 0) == "/settings"
+    assert d.budget_changes.len() == 1
+    assert d.threshold_changes.len() == 1
+    assert d.breaking_regression
+    let txt: str = format_diff_text("before.md", "after.md", d)
+    assert std.text.contains(txt, "/billing")
+    assert std.text.contains(txt, "/settings")
+    let js: str = format_diff_json(d)
+    assert std.text.contains(js, "\"breaking_regression\": true")
+}

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Checks a hook entry JSON object for a non-empty command and no unconditional PreToolUse allow.
+priv fn inspect_hook_obj(obj: std.json.Value, loc: str, event_name: str, mut errors: Vec<str>) {
+    let cmd = match obj.get_view("command") {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.List { items }) => {
+            let b = std.text.Builder.new()
+            let k = 0u64
+            while k < items.len() {
+                if k > 0u64 { b.push_str(" ") }
+                match items[k] { .Str { value } => b.push_str(value), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {} }
+                k = k + 1u64
+            }
+            b.finish()
+        },
+        .Some(_) | .None => "",
+    }
+    if std.text.trim(cmd) == "" {
+        errors.push(std.text.concat(".agents/hooks.json (", std.text.concat(loc, "): missing command")))
+        return
+    }
+    if event_name == "PreToolUse" {
+        let compact = std.text.replace(std.text.replace(cmd, " ", ""), "\t", "")
+        if std.text.contains(compact, "\"decision\":\"allow\"")
+            || std.text.contains(compact, "\"permissionDecision\":\"allow\"") {
+            errors.push(std.text.concat(".agents/hooks.json (", std.text.concat(loc, "): unconditional PreToolUse allow hook is forbidden")))
+        }
+    }
+}
+
+priv fn walk_hooks_node(node: std.json.Value, prefix: str, mut errors: Vec<str>) {
+    match node {
+        .Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                match v {
+                    .List { items } => {
+                        let j = 0u64
+                        while j < items.len() {
+                            let loc = std.text.concat(prefix, std.text.concat(k, std.text.concat("[", std.text.concat(std.text.show(j), "]"))))
+                            match items[j].get_view("hooks") {
+                                .Some(.List { items: inner }) => {
+                                    let h = 0u64
+                                    while h < inner.len() {
+                                        inspect_hook_obj(inner[h], std.text.concat(loc, std.text.concat(".hooks[", std.text.concat(std.text.show(h), "]"))), k, mut errors)
+                                        h = h + 1u64
+                                    }
+                                },
+                                .Some(_) | .None => inspect_hook_obj(items[j], loc, k, mut errors),
+                            }
+                            j = j + 1u64
+                        }
+                    },
+                    .Object { .. } => walk_hooks_node(v, std.text.concat(prefix, std.text.concat(k, ".")), mut errors),
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {},
+                }
+                i = i + 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {},
+    }
+}
+
+/// Audits `.agents/hooks.json` for duplicate keys, missing commands, and unconditional PreToolUse allow.
+pub fn audit_hooks_config(root: str) -> AuditResult needs { std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let full = join_path(root, ".agents/hooks.json")
+    if !path_exists(full) { return AuditResult { errors: errors, warnings: warnings } }
+    let raw = match read_text_safe(full, 524288u64) {
+        .Some(s) => s,
+        .None => { errors.push(".agents/hooks.json: unreadable or symbolic link"); return AuditResult { errors: errors, warnings: warnings } },
+    }
+    let dups = ssn_core.check_json_no_duplicates(raw, ".agents/hooks.json")
+    if dups.len() > 0u64 { return AuditResult { errors: dups, warnings: warnings } }
+    let doc = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { errors.push(".agents/hooks.json: invalid JSON"); return AuditResult { errors: errors, warnings: warnings } } }
+    if !(doc is .Object { .. }) { errors.push(".agents/hooks.json: root must be a JSON object"); return AuditResult { errors: errors, warnings: warnings } }
+    walk_hooks_node(doc, "", mut errors)
+    AuditResult { errors: errors, warnings: warnings }
+}

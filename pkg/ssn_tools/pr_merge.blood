@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.pr_merge
+
+/// Vendor-neutral check item normalized from GitHub `CheckRun` or `StatusContext`.
+pub struct CheckItem {
+    pub name: str,
+    pub status: str,
+    pub conclusion: str,
+    pub state: str,
+    pub is_status_context: bool,
+}
+
+/// Summary classification of PR status checks.
+pub struct CheckSummary {
+    pub state: str,
+    pub total: u64,
+    pub passed: Vec<str>,
+    pub failed: Vec<str>,
+    pub pending: Vec<str>,
+    pub skipped: Vec<str>,
+}
+
+priv fn is_unreserved_uri(b: u8) -> bool {
+    ssn_core.is_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+/// Safely percent-encodes a git ref path per segment, rejecting empty, `.`, `..`, and control chars.
+pub fn encode_ref_path(raw_ref: str) -> Result<str, str> {
+    let val = std.text.trim(raw_ref)
+    if val == "" { return .Err("Invalid empty git ref") }
+    let i = 0u64
+    while i < val.len() {
+        let ch = std.text.byte(val, i)
+        if ch < 32u8 || ch == 127u8 { return .Err("Control character in git ref") }
+        i = i + 1
+    }
+    let segs = std.text.split(val, "/")
+    let b = std.text.Builder.new()
+    i = 0
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg == "" || seg == "." || seg == ".." {
+            return .Err("Unsafe git ref segment")
+        }
+        if i > 0 { b.push_str("/") }
+        let j = 0u64
+        while j < seg.len() {
+            let ch = std.text.byte(seg, j)
+            if is_unreserved_uri(ch) {
+                b.push_byte(ch)
+            } else {
+                b.push_str("%")
+                b.push_byte(hex_upper((ch >> 4u8) & 15u8))
+                b.push_byte(hex_upper(ch & 15u8))
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    .Ok(b.finish())
+}
+
+/// Classifies mixed GitHub `CheckRun` and `StatusContext` entries into `pass|fail|pending|empty`.
+pub fn classify_checks(items: Vec<CheckItem>) -> CheckSummary {
+    let passed: Vec<str> = Vec.new()
+    let failed: Vec<str> = Vec.new()
+    let pending: Vec<str> = Vec.new()
+    let skipped: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < items.len() {
+        let it = items[i]
+        let name = if it.name != "" { it.name.clone() } else { "unnamed-check" }
+        if it.is_status_context {
+            let st = std.text.ascii_upper_str(it.state)
+            if st == "SUCCESS" { passed.push(name) }
+            else if st == "PENDING" || st == "EXPECTED" || st == "" { pending.push(name) }
+            else { failed.push(name) }
+        } else {
+            let status = std.text.ascii_lower_str(it.status)
+            let conc = std.text.ascii_lower_str(it.conclusion)
+            let st = std.text.ascii_upper_str(it.state)
+            if status != "" && status != "completed" {
+                pending.push(name)
+            } else if conc == "skipped" || conc == "neutral" {
+                skipped.push(name.clone())
+                passed.push(name)
+            } else if conc == "success" || st == "SUCCESS" {
+                passed.push(name)
+            } else if conc == "failure" || conc == "timed_out" || conc == "cancelled"
+                || conc == "action_required" || conc == "stale" || conc == "startup_failure"
+                || st == "FAILURE" || st == "ERROR" {
+                failed.push(name)
+            } else if conc == "" && st == "" {
+                pending.push(name)
+            } else {
+                failed.push(name)
+            }
+        }
+        i = i + 1
+    }
+    let overall = if failed.len() > 0 { "fail" }
+        else if pending.len() > 0 { "pending" }
+        else if passed.len() > 0 { "pass" }
+        else { "empty" }
+    CheckSummary {
+        state: overall,
+        total: items.len(),
+        passed: passed,
+        failed: failed,
+        pending: pending,
+        skipped: skipped,
+    }
+}
+
+priv fn valid_method(m: str) -> bool {
+    m == "squash" || m == "merge" || m == "rebase"
+}
+
+priv fn parse_checks_json(raw: str) -> Vec<CheckItem> {
+    let items: Vec<CheckItem> = Vec.new()
+    let c = std.json.Cursor.new(raw)
+    let rollup = match (try c.opt_field("statusCheckRollup")) {
+        .Ok(.Some(r)) => r,
+        _ => { return items },
+    }
+    while true {
+        match (try rollup.next_elem()) {
+            .Ok(.Some(el)) => {
+                let name = match (try el.opt_str("name")) {
+                    .Ok(.Some(n)) => n,
+                    _ => match (try el.opt_str("context")) { .Ok(.Some(cx)) => cx, _ => "unnamed-check" },
+                }
+                let status = match (try el.opt_str("status")) { .Ok(.Some(s)) => s, _ => "" }
+                let conc = match (try el.opt_str("conclusion")) { .Ok(.Some(s)) => s, _ => "" }
+                let state = match (try el.opt_str("state")) { .Ok(.Some(s)) => s, _ => "" }
+                let is_ctx = state != "" && conc == "" && status == ""
+                items.push(CheckItem { name: name, status: status, conclusion: conc, state: state, is_status_context: is_ctx })
+            }
+            _ => { break },
+        }
+    }
+    items
+}
+
+/// Entrypoint for `ssn_tools.pr_merge.main`.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    let pr = match ssn_tools.flag_val(args, "--pr") { .Some(p) => p, .None => "" }
+    let method = match ssn_tools.flag_val(args, "--method") { .Some(m) => std.text.ascii_lower_str(m), .None => "squash" }
+    let dry_run = ssn_tools.has_flag(args, "--dry-run")
+    let as_json = ssn_tools.has_flag(args, "--json")
+    if pr == "" || !valid_method(method) {
+        ssn_tools.write_stderr("Usage: pr_merge --pr <num> [--method squash|merge|rebase] [--dry-run] [--json]")
+        std.sys.Process.exit(2u8)
+        return
+    }
+    let gargs: Vec<str> = Vec.new()
+    gargs.push("pr"); gargs.push("view"); gargs.push(pr.clone())
+    gargs.push("--json"); gargs.push("number,state,headRefName,baseRefName,statusCheckRollup")
+    let res = ssn_tools.run_proc("gh", gargs)
+    if !res.ok {
+        ssn_tools.write_stderr("gh pr view failed: ${res.stderr}")
+        std.sys.Process.exit(1u8)
+        return
+    }
+    let checks = parse_checks_json(res.stdout)
+    let sum = classify_checks(checks)
+    if as_json {
+        ssn_tools.write_stdout("{\"pr\":${pr},\"method\":${ssn_tools.json_str(method)},\"dryRun\":${if dry_run { "true" } else { "false" }},\"checks\":${ssn_tools.json_str(sum.state)},\"passed\":${sum.passed.len()},\"failed\":${sum.failed.len()},\"pending\":${sum.pending.len()}}\n")
+    } else {
+        ssn_tools.write_stdout("PR #${pr} (${method}): checks=${sum.state} passed=${sum.passed.len()} failed=${sum.failed.len()} pending=${sum.pending.len()}\n")
+    }
+    if dry_run { return }
+    if sum.state != "pass" { std.sys.Process.exit(1u8); return }
+    let margs: Vec<str> = Vec.new()
+    margs.push("pr"); margs.push("merge"); margs.push(pr.clone()); margs.push("--${method}"); margs.push("--delete-branch")
+    let mres = ssn_tools.run_proc("gh", margs)
+    if !mres.ok { std.sys.Process.exit(1u8) }
+}

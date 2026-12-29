@@ -1,0 +1,6 @@
+namespace ssn_core
+
+/// Package marker for pure SSN governance core logic.
+pub fn version() -> str {
+    "1.0.0"
+}

@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Result of strict leading YAML frontmatter parsing.
+pub struct StrictFrontmatter {
+    pub ok: bool,
+    pub keys: Vec<str>,
+    pub values: Vec<str>,
+    pub is_array: Vec<bool>,
+    pub body: str,
+    pub errors: Vec<str>,
+}
+
+/// Parsed `## 5. Dev profile` values from AGENTS.md.
+pub struct DevProfile {
+    pub quick_test: str,
+    pub full_test: str,
+    pub merge_gate: str,
+    pub high_risk: Vec<str>,
+    pub do_not_edit: Vec<str>,
+    pub file_limit: u64,
+}
+
+priv fn strip_yaml_comment(raw: str) -> str {
+    let single = false; let double = false; let n = raw.len(); let i = 0u64
+    while i < n {
+        let ch = std.text.byte(raw, i)
+        if double && ch == 92u8 { i = i + 2; continue }
+        if !double && ch == 39u8 {
+            if single && i + 1 < n && std.text.byte(raw, i + 1) == 39u8 { i = i + 2; continue }
+            single = !single
+        } else if !single && ch == 34u8 { double = !double }
+        else if !single && !double && ch == 35u8 && (i == 0 || is_ws(std.text.byte(raw, i - 1))) {
+            return std.text.trim(slice_bytes(raw, 0, i))
+        }
+        i = i + 1
+    }
+    std.text.trim(raw)
+}
+
+priv fn parse_yaml_scalar(token: str, key: str, mut errors: Vec<str>) -> str {
+    if token == "" { return "" }
+    if std.text.starts_with(token, "\"") {
+        if token.len() < 2 || !std.text.ends_with(token, "\"") {
+            errors.push(std.text.concat(key, ": unterminated double-quoted string")); return token.clone()
+        }
+        return slice_bytes(token, 1, token.len() - 1)
+    }
+    if std.text.starts_with(token, "'") {
+        if token.len() < 2 || !std.text.ends_with(token, "'") {
+            errors.push(std.text.concat(key, ": unterminated single-quoted string")); return token.clone()
+        }
+        return std.text.replace(slice_bytes(token, 1, token.len() - 1), "''", "'")
+    }
+    if std.text.contains(token, ": ") { errors.push(std.text.concat(key, ": unquoted scalar contains \": \" (quote the value)")) }
+    let b0 = std.text.byte(token, 0)
+    if b0 == 64u8 || b0 == 96u8 { errors.push(std.text.concat(key, ": unquoted scalar starts with reserved YAML indicator")) }
+    token.clone()
+}
+
+priv fn has_key(keys: Vec<str>, k: str) -> bool {
+    let i = 0u64
+    while i < keys.len() { if keys[i] == k { return true }; i = i + 1 }
+    false
+}
+
+priv fn split_fm_kv(line: str) -> Option<(str, str)> {
+    let n = line.len(); let i = 0u64
+    while i < n && is_token_dash(std.text.byte(line, i)) { i = i + 1 }
+    if i == 0 || i >= n || std.text.byte(line, i) != 58u8 { return .None }
+    let rest = if i + 1 < n { std.text.trim_start(slice_bytes(line, i + 1, n)) } else { "" }
+    .Some((slice_bytes(line, 0, i), rest))
+}
+
+priv fn is_block_indicator(t: str) -> bool {
+    if t.len() == 0 { return false }
+    let b0 = std.text.byte(t, 0)
+    if b0 != 124u8 && b0 != 62u8 { return false }
+    let i = 1u64
+    while i < t.len() {
+        let b = std.text.byte(t, i)
+        if b != 43u8 && b != 45u8 && !is_digit(b) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Looks up a parsed frontmatter key's value.
+pub fn fm_get(fm: StrictFrontmatter, key: str) -> Option<str> {
+    let i = 0u64
+    while i < fm.keys.len() { if fm.keys[i] == key { return .Some(fm.values[i].clone()) }; i = i + 1 }
+    .None
+}
+
+/// Checks whether a parsed frontmatter key was defined as a YAML array.
+pub fn fm_is_array(fm: StrictFrontmatter, key: str) -> bool {
+    let i = 0u64
+    while i < fm.keys.len() { if fm.keys[i] == key { return fm.is_array[i] }; i = i + 1 }
+    false
+}
+
+/// Strictly parses leading YAML frontmatter (`--- ... ---`), rejecting duplicate keys,
+/// literal `|` blocks on `description`, and unquoted `: ` inside scalars.
+pub fn parse_frontmatter_strict(raw: str) -> StrictFrontmatter {
+    let clean = if raw.len() >= 3 && std.text.byte(raw, 0) == 0xEFu8
+        && std.text.byte(raw, 1) == 0xBBu8 && std.text.byte(raw, 2) == 0xBFu8 {
+        slice_bytes(raw, 3, raw.len())
+    } else { raw }
+    let lines = split_lines_lf(clean)
+    let keys = Vec.new(); let values = Vec.new(); let is_arr = Vec.new(); let errors = Vec.new()
+    if lines.len() < 2 || lines[0] != "---" {
+        errors.push("Missing leading YAML frontmatter block (---)")
+        return StrictFrontmatter { ok: false, keys: keys, values: values, is_array: is_arr, body: clean, errors: errors }
+    }
+    let close_idx = 0u64; let found_close = false; let ci = 1u64
+    while ci < lines.len() { if lines[ci] == "---" { close_idx = ci; found_close = true; break }; ci = ci + 1 }
+    if !found_close {
+        errors.push("Missing leading YAML frontmatter block (---)")
+        return StrictFrontmatter { ok: false, keys: keys, values: values, is_array: is_arr, body: clean, errors: errors }
+    }
+    let i = 1u64
+    while i < close_idx {
+        let ln = lines[i]; let tr = std.text.trim(ln)
+        if tr == "" || std.text.starts_with(tr, "#") { i = i + 1; continue }
+        match split_fm_kv(ln) {
+            .None => { errors.push(std.text.concat("Invalid frontmatter syntax: ", tr)) }
+            .Some((key, raw_val)) => {
+                if has_key(keys, key) { errors.push(std.text.concat("Duplicate frontmatter key: ", key)) }
+                let vt = strip_yaml_comment(raw_val); let val_out = ""; let arr_flag = false
+                if is_block_indicator(vt) {
+                    if key == "description" && std.text.starts_with(vt, "|") {
+                        errors.push("description: literal block scalar \"|\" is forbidden; use an inline string or folded \">\"")
+                    }
+                    let b = std.text.Builder.new(); let first = true
+                    while i + 1 < close_idx {
+                        let nxt = lines[i + 1]; let nt = std.text.trim(nxt)
+                        if nt != "" && !is_ws(std.text.byte(nxt, 0)) { break }
+                        i = i + 1
+                        if nt != "" { if !first { b.push_str(if std.text.starts_with(vt, ">") { " " } else { "\n" }) }; b.push_str(nt); first = false }
+                    }
+                    val_out = b.finish()
+                } else if std.text.starts_with(vt, "[") && std.text.ends_with(vt, "]") {
+                    arr_flag = true; val_out = vt
+                } else if vt == "" {
+                    let b = std.text.Builder.new(); let mode = 0u8
+                    while i + 1 < close_idx {
+                        let nxt = lines[i + 1]; let nt = std.text.trim(nxt)
+                        if nt == "" || std.text.starts_with(nt, "#") { i = i + 1; continue }
+                        if !is_ws(std.text.byte(nxt, 0)) { break }
+                        i = i + 1
+                        if std.text.starts_with(nt, "- ") && mode != 2u8 {
+                            mode = 1u8; arr_flag = true
+                            let item_v = strip_yaml_comment(slice_bytes(nt, 2, nt.len()))
+                            let sv = parse_yaml_scalar(item_v, std.text.concat(key, "[]"), mut errors)
+                            if b.len() > 0 { b.push_str(",") }; b.push_str(sv)
+                        } else if split_fm_kv(nt).is_some() && mode != 1u8 { mode = 2u8 }
+                        else { errors.push(std.text.concat("Invalid nested YAML under ", key)) }
+                    }
+                    val_out = b.finish()
+                } else {
+                    val_out = parse_yaml_scalar(vt, key, mut errors)
+                }
+                keys.push(key); values.push(val_out); is_arr.push(arr_flag)
+            }
+        }
+        i = i + 1
+    }
+    let body_b = std.text.Builder.new(); let bi = close_idx + 1
+    while bi < lines.len() { if bi > close_idx + 1 { body_b.push_str("\n") }; body_b.push_str(lines[bi]); bi = bi + 1 }
+    StrictFrontmatter { ok: errors.len() == 0, keys: keys, values: values, is_array: is_arr, body: body_b.finish(), errors: errors }
+}
+
+priv fn parse_csv_items(raw: str) -> Vec<str> {
+    let out = Vec.new(); let parts = std.text.split(raw, ","); let i = 0u64
+    while i < parts.len() {
+        let p = std.text.trim(parts[i])
+        if std.text.starts_with(p, "`") && std.text.ends_with(p, "`") && p.len() >= 2 { p = slice_bytes(p, 1, p.len() - 1) }
+        if p != "" { out.push(p) }; i = i + 1
+    }
+    out
+}
+
+/// Extracts `## 5. Dev profile` fields from AGENTS.md markdown content.
+pub fn parse_dev_profile(agents_md: str) -> DevProfile {
+    let qt = ""; let ft = ""; let mg = ""; let hr = Vec.new(); let dne = Vec.new(); let fl = 300u64
+    let lines = split_lines_lf(agents_md); let active = false; let i = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if std.text.starts_with(t, "## ") {
+            if std.text.contains(std.text.ascii_lower_str(t), "dev profile") { active = true; i = i + 1; continue }
+            else if active { break }
+        }
+        if active && std.text.starts_with(t, "- ") {
+            match (try std.text.split_once(slice_bytes(t, 2, t.len()), ":")) {
+                .Err(_) => {}
+                .Ok(pair) => {
+                    let k = std.text.ascii_lower_str(std.text.trim(pair.before))
+                    let v = std.text.trim(pair.after)
+                    let unq = if std.text.starts_with(v, "`") && std.text.ends_with(v, "`") && v.len() >= 2 { slice_bytes(v, 1, v.len() - 1) } else { v }
+                    if k == "quick-test" { qt = unq }
+                    else if k == "full-test" { ft = unq }
+                    else if k == "merge-gate" { mg = unq }
+                    else if k == "high-risk" { hr = parse_csv_items(v) }
+                    else if k == "do-not-edit" { dne = parse_csv_items(v) }
+                    else if k == "file-limit" {
+                        let parsed_fl: Option<u64> = try std.text.parse_u64(unq)
+                        match parsed_fl { .Some(n) => { fl = n }, .None => {} }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    DevProfile { quick_test: qt, full_test: ft, merge_gate: mg, high_risk: hr, do_not_edit: dne, file_limit: fl }
+}

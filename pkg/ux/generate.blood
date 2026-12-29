@@ -1,0 +1,174 @@
+namespace ux
+
+// UX.md v1.0 specification generator supporting presets, archetypes, and scan files.
+
+pub struct GenerateOptions {
+    pub preset: Option<str>,
+    pub archetype: Option<str>,
+    pub project: Option<str>,
+    pub profile: Option<str>,
+    pub from_scan: Option<str>,
+    pub output: str,
+}
+
+priv fn replace_line_value(content: str, prefix: str, replacement: str) -> str {
+    let lines: Vec<str> = ux_core.split_lines_lf(content)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let replaced: bool = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = ux_core.str_at(lines, i)
+        if !replaced && std.text.starts_with(line, prefix) {
+            out.push_str(replacement)
+            replaced = true
+        } else {
+            out.push_str(line)
+        }
+        if i + 1 < lines.len() { out.push_byte('\n') }
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn read_scan_str(raw: str, key: str) -> Option<str> {
+    match try std.json.Value.parse(raw) {
+        .Ok(val) => match val.get_view(key) {
+            .Some(field) => match field.as_str_view() {
+                .Some(s) => .Some(s.to_owned()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv struct OverrideParams {
+    pub project: str,
+    pub profile: str,
+    pub token_source: str,
+}
+
+priv fn apply_example_overrides(raw: str, p: view OverrideParams) -> str {
+    let doc: str = replace_line_value(raw, "project:", "project: \"${p.project}\"")
+    doc = replace_line_value(doc, "platform_profile:", "platform_profile: \"${p.profile}\"")
+    doc = replace_line_value(doc, "token_source:", "token_source: \"${p.token_source}\"")
+    replace_line_value(doc, "# UX.md:", "# UX.md: ${p.project}")
+}
+
+pub fn generate_spec_content(options: view GenerateOptions) -> (bool, str, str) needs { std.sys.Fs } {
+    let scan_project: Option<str> = .None
+    let scan_arch: Option<str> = .None
+    let scan_profile: Option<str> = .None
+    let scan_token: str = "standalone"
+
+    match options.from_scan {
+        .Some(scan_path) => match read_text_opt(scan_path) {
+            .Some(raw_scan) => {
+                scan_project = read_scan_str(raw_scan, "project")
+                scan_arch = read_scan_str(raw_scan, "inferred_archetype")
+                scan_profile = read_scan_str(raw_scan, "platform_profile")
+                match read_scan_str(raw_scan, "token_source") {
+                    .Some(ts) => { scan_token = ts },
+                    .None => {},
+                }
+            },
+            .None => { return (false, "Scan file not found: ${scan_path}", "") },
+        },
+        .None => {},
+    }
+
+    let preset_arch: Option<str> = .None
+    let preset_project: Option<str> = .None
+    match options.preset {
+        .Some(pname) => match ux_core.lookup_preset(pname) {
+            .Some(p) => {
+                preset_arch = .Some(p.archetype)
+                preset_project = .Some(p.default_project)
+            },
+            .None => {
+                return (false, "Unknown preset \"${pname}\". Run with --list-presets to inspect available presets.", "")
+            },
+        },
+        .None => {},
+    }
+
+    let resolved_arch: str = match options.archetype {
+        .Some(a) => a.clone(),
+        .None => match preset_arch {
+            .Some(pa) => pa,
+            .None => match scan_arch {
+                .Some(sa) => sa,
+                .None => "b2b-saas-workspace",
+            },
+        },
+    }
+    if !ux_core.is_valid_archetype(resolved_arch) {
+        return (false, "Unknown archetype \"${resolved_arch}\".", "")
+    }
+
+    let resolved_project: str = match options.project {
+        .Some(p) => p.clone(),
+        .None => match preset_project {
+            .Some(pp) => pp,
+            .None => match scan_project {
+                .Some(sp) => sp,
+                .None => "My Workspace",
+            },
+        },
+    }
+
+    let resolved_profile: str = match options.profile {
+        .Some(pr) => pr.clone(),
+        .None => match scan_profile {
+            .Some(sp) => sp,
+            .None => "web-app",
+        },
+    }
+
+    let out_dir: str = parent_dir(options.output)
+    let token_source: str = if file_exists(join_path(out_dir, "DESIGN.md")) {
+        "DESIGN.md"
+    } else if file_exists("DESIGN.md") {
+        "DESIGN.md"
+    } else { scan_token }
+
+    let example_path: str = join_path("examples", join_path(resolved_arch, "UX.md"))
+    let content: str = match read_text_opt(example_path) {
+        .Some(raw) => {
+            let ov: OverrideParams = OverrideParams {
+                project: resolved_project,
+                profile: resolved_profile,
+                token_source,
+            }
+            apply_example_overrides(raw, ov)
+        },
+        .None => ux_core.build_archetype_spec(resolved_arch, resolved_project, resolved_profile, token_source),
+    }
+    (true, content, resolved_arch)
+}
+
+pub fn run_generate_cli(args: view Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if has_flag(args, "--list-presets") {
+        print_out(ux_core.list_presets_text())
+        return 0
+    }
+    let output: str = match flag_value(args, "--output") { .Some(o) => o, .None => "UX.md" }
+    let opts: GenerateOptions = GenerateOptions {
+        preset: flag_value(args, "--preset"),
+        archetype: flag_value(args, "--archetype"),
+        project: flag_value(args, "--project"),
+        profile: flag_value(args, "--profile"),
+        from_scan: flag_value(args, "--from-scan"),
+        output: output.clone(),
+    }
+    let (ok, payload, arch) = generate_spec_content(opts)
+    if !ok {
+        println_err("ERROR: ${payload}")
+        return 1
+    }
+    match write_text_file(output, payload) {
+        .Some(err) => { println_err("ERROR: ${err}"); 1 },
+        .None => { println_out("PASS: Generated ${output} (archetype: ${arch})"); 0 },
+    }
+}

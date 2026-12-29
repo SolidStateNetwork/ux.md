@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.init
+
+/// Doctor health check summary for a Blood-native SSN workspace.
+pub struct DoctorReport {
+    pub ok: bool,
+    pub blood_version: str,
+    pub clang_version: str,
+    pub bsqlite_ok: bool,
+    pub git_version: str,
+    pub invalid_json: Vec<str>,
+    pub claude_parity: bool,
+    pub drift_ok: bool,
+    pub stack: ssn.StackDetection,
+}
+
+priv fn env_template() -> str {
+    "# Local environment secrets (never commit .env)\n"
+}
+
+priv fn usage_text() -> str {
+    "Usage: blood run --read-only-store ssn.init.main -- [options]\n  --role <csv>       Role contracts (default: developer)\n  --stack <spec>     blood|auto|none|all (default: auto)\n  --harnesses <csv>  all or subset of claude,codex,opencode,antigravity,cursor,copilot\n  --doctor           Check Blood, Clang, bsqlite, Git, JSON configs, parity, and drift\n  --repair           Restore missing or drifted managed files\n  --clean            Remove generated harness files and mirrors\n  --force            Overwrite user-edited managed files\n  --json             Print JSON output\n  --help             Show help\n"
+}
+
+/// Mirrors `.agents/skills/*` into `.claude/skills/*` with Claude invocation projection.
+pub fn mirror_skills_for_claude(root: str) -> u64 needs { std.sys.Fs } {
+    let src_root = ssn.join_path(root, ".agents/skills")
+    let dst_root = ssn.join_path(root, ".claude/skills")
+    if !ssn.is_real_dir(src_root) { return 0u64 }
+    let _mk = try std.sys.Fs.make_dir_all(dst_root)
+    let entries = try { std.sys.Fs.list(src_root)? } catch { std.sys.IoError { .. } => { return 0u64 } }
+    let mirrored = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let src = ssn.join_path(src_root, name)
+        if !std.text.starts_with(name, ".") && ssn.is_real_dir(src) {
+            let dst = ssn.join_path(dst_root, name)
+            let _c = ssn.copy_dir_no_symlink(src, dst)
+            let md = ssn.join_path(dst, "SKILL.md")
+            match ssn.read_text_safe(md, 524288u64) {
+                .Some(raw) => { let _w = ssn.write_text_atomic(md, ssn.project_claude_skill_markdown(raw)) },
+                .None => {},
+            }
+            mirrored = mirrored + 1u64
+        }
+        i = i + 1u64
+    }
+    mirrored
+}
+
+/// Chains `blood run --read-only-store ssn.gov.main` into the Git `pre-commit` hook.
+pub fn install_pre_commit_hook(root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let r = ssn.run_git(root, ["rev-parse", "--git-path", "hooks"])
+    if !r.ok { return false }
+    let rel = std.text.trim(r.stdout)
+    if rel == "" { return false }
+    let dir = ssn.join_path(root, rel)
+    let _mk = try std.sys.Fs.make_dir_all(dir)
+    let hook = ssn.join_path(dir, "pre-commit")
+    let cmd_line = "blood run --read-only-store ssn.gov.main\n"
+    if !ssn.path_exists(hook) {
+        return ssn.write_text_atomic(hook, std.text.concat("#!/bin/sh\n", cmd_line))
+    }
+    let existing = ssn.read_text_safe(hook, 262144u64) ?? ""
+    if std.text.contains(existing, "ssn.gov.main") { return true }
+    let sep = if existing == "" || std.text.ends_with(existing, "\n") { "" } else { "\n" }
+    ssn.write_text_atomic(hook, std.text.concat(existing, std.text.concat(sep, cmd_line)))
+}
+
+priv fn ensure_env_files(root: str) needs { std.sys.Fs } {
+    let names = [".env.example", ".env"]
+    let i = 0u64
+    while i < names.len() {
+        let p = ssn.join_path(root, names[i])
+        if !ssn.path_exists(p) { let _w = ssn.write_text_atomic(p, env_template()) }
+        i = i + 1u64
+    }
+}
+
+priv fn check_bsqlite_memory() -> bool needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open_memory_rw()
+    match opened {
+        .Err(_) => false,
+        .Ok(db) => {
+            let r = try db.exec("SELECT 1")
+            db.close()
+            r is .Ok(_)
+        },
+    }
+}
+
+/// Runs the Blood-native environment and configuration doctor.
+pub fn run_doctor(root: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
+    let bv = ssn.run_cmd("blood", ["--version"], root)
+    let cv = ssn.run_cmd("clang", ["--version"], root)
+    let gv = ssn.run_cmd("git", ["--version"], root)
+    let bsql = check_bsqlite_memory()
+    let cfgs = [".mcp.json", ".vscode/mcp.json", ".cursor/mcp.json", "opencode.json", ".agents/hooks.json"]
+    let invalid: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < cfgs.len() {
+        let rel = cfgs[i]
+        let full = ssn.join_path(root, rel)
+        match ssn.read_text_safe(full, 524288u64) {
+            .None => invalid.push(std.text.concat(rel, " (missing)")),
+            .Some(raw) => {
+                let dups = ssn_core.check_json_no_duplicates(raw, rel)
+                if dups.len() > 0u64 { invalid.push(dups[0].clone()) }
+                else { match try std.json.Value.parse(raw) { .Err(_) => invalid.push(std.text.concat(rel, " (invalid JSON)")), .Ok(_) => {} } }
+            },
+        }
+        i = i + 1u64
+    }
+    let skills = ssn.gov.bundled_skills()
+    let parity = true
+    let si = 0u64
+    while si < skills.len() {
+        if !ssn.path_exists(ssn.join_path(root, std.text.concat(".claude/skills/", std.text.concat(skills[si], "/SKILL.md")))) {
+            parity = false
+        }
+        si = si + 1u64
+    }
+    let drift = ssn.check_managed_drift(root)
+    let stack = ssn.detect_project_stack(root)
+    let blood_line = std.text.trim(ssn_core.split_lines_lf(bv.stdout)[0])
+    let clang_line = if cv.ok { std.text.trim(ssn_core.split_lines_lf(cv.stdout)[0]) } else { "missing" }
+    let git_line = if gv.ok { std.text.trim(ssn_core.split_lines_lf(gv.stdout)[0]) } else { "missing" }
+    let ok = bv.ok && bsql && gv.ok && invalid.len() == 0u64 && drift.ok
+    DoctorReport {
+        ok: ok,
+        blood_version: if bv.ok { blood_line } else { "missing" },
+        clang_version: clang_line,
+        bsqlite_ok: bsql,
+        git_version: git_line,
+        invalid_json: invalid,
+        claude_parity: parity,
+        drift_ok: drift.ok,
+        stack: stack,
+    }
+}
+
+/// Removes generated harness projections and Claude/Cursor skill mirrors.
+pub fn clean_generated(root: str, force: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let removed = ssn.clean_managed_files(root, force)
+    let mirrors = [".claude/skills", ".cursor/skills"]
+    let i = 0u64
+    while i < mirrors.len() {
+        let p = ssn.join_path(root, mirrors[i])
+        if ssn.path_exists(p) {
+            let _rm = try std.sys.Fs.remove_tree(p)
+            removed.push(mirrors[i].clone())
+        }
+        i = i + 1u64
+    }
+    removed
+}
+
+priv fn flag_val(args: Vec<str>, name: str) -> str {
+    let i = 0u64
+    let pfx = std.text.concat(name, "=")
+    while i < args.len() {
+        if args[i] == name && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        if std.text.starts_with(args[i], pfx) { return ssn_core.slice_bytes(args[i], pfx.len(), args[i].len()) }
+        i = i + 1u64
+    }
+    ""
+}
+
+/// CLI entrypoint for Blood-native project initialization (`ssn.init.main`).
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if ssn.vec_has_str(args, "--help") || ssn.vec_has_str(args, "-h") {
+            let _w = try std.sys.Stdio.write_out(std.bytes.of_str(usage_text()).view_of())
+            return
+        }
+        let root = flag_val(args, "--root")
+        if root == "" { root = ssn.resolve_cwd() }
+        let force = ssn.vec_has_str(args, "--force")
+        let role_csv = flag_val(args, "--role")
+        if role_csv == "" { role_csv = "developer" }
+        let roles = try { ssn_core.normalize_roles(role_csv)? } catch { ssn_core.RoleError { message } => { std.sys.Stdio.eprintln(message); std.sys.Process.exit(1u8); return } }
+        let stack_spec = flag_val(args, "--stack")
+        if stack_spec == "" { stack_spec = "auto" }
+        let harnesses_spec = flag_val(args, "--harnesses")
+        if harnesses_spec == "" { harnesses_spec = "all" }
+
+        if ssn.vec_has_str(args, "--clean") {
+            let rem = clean_generated(root, force)
+            let _w = try std.sys.Stdio.write_out(std.bytes.of_str(std.text.concat("Cleaned ", std.text.concat(std.text.show(rem.len()), " item(s).\n"))).view_of())
+            return
+        }
+        if ssn.vec_has_str(args, "--doctor") {
+            let rep = run_doctor(root)
+            let b = std.text.Builder.new()
+            b.push_str("{\"ok\":"); b.push_str(if rep.ok { "true" } else { "false" })
+            b.push_str(",\"blood\":"); b.push_str(ux_core.json_escape_str(rep.blood_version))
+            b.push_str(",\"clang\":"); b.push_str(ux_core.json_escape_str(rep.clang_version))
+            b.push_str(",\"bsqlite\":"); b.push_str(if rep.bsqlite_ok { "true" } else { "false" })
+            b.push_str(",\"git\":"); b.push_str(ux_core.json_escape_str(rep.git_version))
+            b.push_str(",\"claudeParity\":"); b.push_str(if rep.claude_parity { "true" } else { "false" })
+            b.push_str(",\"driftOk\":"); b.push_str(if rep.drift_ok { "true" } else { "false" }); b.push_str("}\n")
+            let _w = try std.sys.Stdio.write_out(std.bytes.of_str(b.finish()).view_of())
+            if !rep.ok { std.sys.Process.exit(1u8) }
+            return
+        }
+        let is_repair = ssn.vec_has_str(args, "--repair")
+        if !is_repair {
+            ensure_env_files(root)
+            let _h = install_pre_commit_hook(root)
+        }
+        match ssn.compile_harnesses(root, harnesses_spec, stack_spec, roles, force || is_repair) {
+            .Err(err) => { std.sys.Stdio.eprintln(err); std.sys.Process.exit(1u8) },
+            .Ok(res) => {
+                let m = mirror_skills_for_claude(root)
+                let msg = std.text.concat("Ready (files=", std.text.concat(std.text.show(res.managed_files.len()), std.text.concat(", mirrored=", std.text.concat(std.text.show(m), ")\n"))))
+                let _w = try std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())
+            },
+        }
+    }
+}

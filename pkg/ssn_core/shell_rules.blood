@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Checks whether a basename is a protected linter, formatter, or workspace config file.
+pub fn is_protected_config_name(basename: str) -> bool {
+    let low = std.text.ascii_lower_str(posix_basename(basename))
+    if low == "workspace.blood" || low == ".eslintrc" || low == ".eslintignore"
+        || low == ".prettierrc" || low == ".prettierignore" || low == "biome.json"
+        || low == "biome.jsonc" || low == ".biome.json" || low == ".biome.jsonc"
+        || low == "ruff.toml" || low == ".ruff.toml" || low == ".shellcheckrc"
+        || low == ".stylelintrc" || low == ".stylelintignore"
+        || low == ".markdownlintrc" || low == ".markdownlintignore" {
+        return true
+    }
+    let cfg_prefixes = ["eslint.config.", "prettier.config.", "stylelint.config.", "commitlint.config.", "oxlint.config."]
+    let i = 0u64
+    while i < cfg_prefixes.len() { if std.text.starts_with(low, cfg_prefixes[i]) { return true }; i = i + 1 }
+    let dot_prefixes = [".eslintrc.", ".prettierrc.", ".stylelintrc.", ".markdownlint.", ".markdownlintrc.", ".markdownlint-cli2."]
+    i = 0
+    while i < dot_prefixes.len() { if std.text.starts_with(low, dot_prefixes[i]) { return true }; i = i + 1 }
+    false
+}
+
+priv fn is_main_ref(r: str) -> bool {
+    let s = if std.text.starts_with(r, "+") { slice_bytes(r, 1, r.len()) } else { r }
+    let dst = match (try std.text.rfind(s, ":")) {
+        .Ok(idx) => slice_bytes(s, idx + 1, s.len()),
+        .Err(_) => s,
+    }
+    let low = std.text.ascii_lower_str(dst)
+    low == "main" || low == "master" || low == "refs/heads/main" || low == "refs/heads/master"
+}
+
+/// Inspects `git` arguments for hook bypasses, destructive reset/clean, or unsafe force pushes.
+pub fn check_git_tokens(args: Vec<str>) -> Option<str> {
+    let i = 0u64
+    while i < args.len() && std.text.starts_with(args[i], "-") {
+        let t = args[i]
+        if t == "--" { return .None }
+        if t == "-c" || std.text.starts_with(t, "-c") {
+            let raw_kv = if t == "-c" { if i + 1 < args.len() { i = i + 1; args[i].clone() } else { "" } } else { slice_bytes(t, 2, t.len()) }
+            let key = std.text.ascii_lower_str(std.text.trim(match (try std.text.split_once(raw_kv, "=")) { .Ok(p) => p.before, .Err(_) => raw_kv }))
+            if key == "core.hookspath" || key == "include.path" || (std.text.starts_with(key, "includeif.") && std.text.ends_with(key, ".path")) {
+                return .Some("Overriding Git hooks configuration (core.hooksPath / include.path) is blocked.")
+            }
+            i = i + 1; continue
+        }
+        let skip = t == "-C" || t == "--git-dir" || t == "--work-tree" || t == "--namespace" || t == "--config-env"
+        i = i + (if skip { 2u64 } else { 1u64 })
+    }
+    if i >= args.len() { return .None }
+    let sub = std.text.ascii_lower_str(args[i]); let rest_start = i + 1; let end_opts = args.len(); let k = rest_start
+    while k < args.len() { if args[k] == "--" { end_opts = k; break }; k = k + 1 }
+    if sub == "commit" {
+        let j = rest_start
+        while j < end_opts {
+            let t = args[j]
+            if t == "--no-verify" { return .Some("Bypassing Git commit hooks (--no-verify) is blocked.") }
+            if t == "-m" || t == "--message" || t == "-F" || t == "--file" || t == "-C" || t == "-c" || t == "--author" || t == "--date" || t == "--template" || t == "-t" { j = j + 2; continue }
+            if t.len() >= 2 && std.text.byte(t, 0) == 45u8 && std.text.byte(t, 1) != 45u8 {
+                let c = 1u64
+                while c < t.len() {
+                    let b = std.text.byte(t, c)
+                    if b == 110u8 { return .Some("Bypassing Git commit hooks (-n / --no-verify) is blocked.") }
+                    if b == 109u8 || b == 70u8 || b == 67u8 || b == 99u8 || b == 116u8 { if c + 1 == t.len() { j = j + 1 }; break }
+                    c = c + 1
+                }
+            }
+            j = j + 1
+        }
+    } else if sub == "push" || sub == "merge" || sub == "rebase" || sub == "am" {
+        let has_force = false; let has_lease = false; let pos: Vec<str> = Vec.new(); let j = rest_start
+        while j < args.len() {
+            let t = args[j]
+            if j == end_opts { j = j + 1; while j < args.len() { pos.push(args[j].clone()); j = j + 1 }; break }
+            if t == "--no-verify" { return .Some(std.text.concat("Bypassing Git ", std.text.concat(sub, " hooks (--no-verify) is blocked."))) }
+            if sub == "push" && (t == "-o" || t == "--push-option" || t == "--repo" || t == "--receive-pack" || t == "--exec") { j = j + 2; continue }
+            if t == "--force" || (t.len() >= 2 && std.text.byte(t, 0) == 45u8 && std.text.byte(t, 1) != 45u8 && std.text.contains(t, "f")) { has_force = true }
+            else if std.text.starts_with(t, "--force-with-lease") { has_lease = true }
+            else if !std.text.starts_with(t, "-") { pos.push(t.clone()) }
+            j = j + 1
+        }
+        if sub == "push" {
+            let ri = 1u64; let bad_ref = false
+            while ri < pos.len() {
+                let r = pos[ri]
+                if (std.text.starts_with(r, "+") && is_main_ref(r)) || ((has_force || has_lease) && is_main_ref(r)) { bad_ref = true }
+                ri = ri + 1
+            }
+            if bad_ref || (has_force && pos.len() <= 1) { return .Some("Force-pushing to main/master (or unbounded git push --force) is blocked.") }
+        }
+    } else if sub == "reset" {
+        let j = rest_start
+        while j < end_opts { if args[j] == "--hard" { return .Some("Destructive git reset --hard is blocked.") }; j = j + 1 }
+    } else if sub == "clean" {
+        let dry = false; let force = false; let j = rest_start
+        while j < end_opts {
+            let t = args[j]
+            if t == "--dry-run" || (t.len() >= 2 && std.text.byte(t, 0) == 45u8 && std.text.byte(t, 1) != 45u8 && std.text.contains(t, "n")) { dry = true }
+            if t == "--force" || (t.len() >= 2 && std.text.byte(t, 0) == 45u8 && std.text.byte(t, 1) != 45u8 && std.text.contains(t, "f")) { force = true }
+            j = j + 1
+        }
+        if force && !dry { return .Some("Destructive git clean -f/-fd is blocked.") }
+    }
+    .None
+}
+
+/// Inspects `rm` arguments for recursive deletion of protected roots.
+pub fn check_rm_tokens(args: Vec<str>, root: str, home: str) -> Option<str> {
+    let rec = false; let end_opts = false; let targets = Vec.new(); let i = 0u64
+    while i < args.len() {
+        let t = args[i]
+        if !end_opts && t == "--" { end_opts = true }
+        else if !end_opts && t.len() > 1 && std.text.starts_with(t, "-") {
+            if t == "--recursive" || (!std.text.starts_with(t, "--") && (std.text.contains(t, "r") || std.text.contains(t, "R"))) { rec = true }
+        } else { targets.push(t.clone()) }
+        i = i + 1
+    }
+    if !rec { return .None }
+    let nroot = posix_join_norm("/", root)
+    let nhome = if home == "" { "" } else { posix_join_norm("/", home) }
+    let ti = 0u64
+    while ti < targets.len() {
+        let raw = targets[ti]; let clean = std.text.trim(raw)
+        while clean.len() > 1 && std.text.ends_with(clean, "/") { clean = slice_bytes(clean, 0, clean.len() - 1) }
+        if clean == "" || clean == "/" || clean == "/*" || clean == "~" || clean == "~/*"
+            || clean == "$$HOME" || clean == "$${HOME}" || clean == "$$HOME/*" || clean == "$${HOME}/*"
+            || clean == "." || clean == ".." {
+            return .Some(std.text.concat("Destructive recursive delete target \"", std.text.concat(raw, "\" is blocked.")))
+        }
+        let res = posix_join_norm(nroot, raw)
+        if res == "/" || res == nroot || (nhome != "" && res == nhome) {
+            return .Some(std.text.concat("Destructive recursive delete of protected root \"", std.text.concat(raw, "\" is blocked.")))
+        }
+        ti = ti + 1
+    }
+    .None
+}

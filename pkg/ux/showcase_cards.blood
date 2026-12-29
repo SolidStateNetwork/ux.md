@@ -1,0 +1,141 @@
+namespace ux
+
+// Showcase blueprint metadata and workbench/directory HTML builders.
+
+pub struct ShowcaseEntry {
+    pub id: str,
+    pub label: str,
+    pub preset: str,
+    pub project: str,
+    pub summary: str,
+    pub routes_count: u64,
+    pub left_nav_px: u64,
+    pub right_panel_px: u64,
+    pub content_min_px: u64,
+    pub modal_max_fields: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub cli_cmd: str,
+    pub preview_href: str,
+    pub raw_href: str,
+}
+
+priv fn fmt_budget(e: view ShowcaseEntry) -> str {
+    let ln: str = ux_core.u64_to_str(e.left_nav_px)
+    let rp: str = ux_core.u64_to_str(e.right_panel_px)
+    let cm: str = ux_core.u64_to_str(e.content_min_px)
+    "${ln}px / ${rp}px / >= ${cm}px"
+}
+
+pub fn entry_to_json(e: view ShowcaseEntry) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bud: str = json_str_field(fmt_budget(e))
+    out.push_str("{")
+    out.push_str("\"id\":${json_str_field(e.id)},")
+    out.push_str("\"label\":${json_str_field(e.label)},")
+    out.push_str("\"preset\":${json_str_field(e.preset)},")
+    out.push_str("\"project\":${json_str_field(e.project)},")
+    out.push_str("\"summary\":${json_str_field(e.summary)},")
+    out.push_str("\"routes\":${ux_core.u64_to_str(e.routes_count)},")
+    out.push_str("\"budget\":${bud},")
+    out.push_str("\"modal\":${ux_core.u64_to_str(e.modal_max_fields)},")
+    out.push_str("\"errors\":${ux_core.u64_to_str(e.errors)},")
+    out.push_str("\"warnings\":${ux_core.u64_to_str(e.warnings)},")
+    out.push_str("\"cli\":${json_str_field(e.cli_cmd)},")
+    out.push_str("\"preview\":${json_str_field(e.preview_href)},")
+    out.push_str("\"raw\":${json_str_field(e.raw_href)}}")
+    out.into_str_lossy()
+}
+
+pub fn render_workbench_html(entries: view Vec<ShowcaseEntry>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("<div class=\"workbench-panel\" aria-label=\"Interactive blueprint inspector\">\n")
+    out.push_str("  <div class=\"workbench-header\"><h2>Reference Blueprint Workbench</h2><span class=\"brand-tag\">5 validated specs</span></div>\n")
+    out.push_str("  <div class=\"tab-row\" role=\"tablist\" aria-label=\"UX archetypes\">\n")
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries.get_view(i) {
+            .Some(e) => {
+                let sel: str = if i == 0 { "true" } else { "false" }
+                let idx_s: str = ux_core.u64_to_str(i)
+                let eid: str = ux_core.esc_html(e.id)
+                out.push_str("    <button type=\"button\" class=\"arch-tab\" role=\"tab\" aria-selected=\"${sel}\" data-idx=\"${idx_s}\">${eid}</button>\n")
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    out.push_str("  </div>\n")
+    let f_sum: str = ""
+    let f_bud: str = ""
+    let f_routes: str = "0"
+    let f_modal: str = "4 fields"
+    let f_lint: str = "0 errors / 0 warnings"
+    let f_cli: str = ""
+    let f_prev: str = "./examples/b2b-saas-workspace.html"
+    let f_raw: str = "./examples/b2b-saas-workspace-UX.md"
+    if entries.len() > 0 {
+        match entries.get_view(0) {
+            .Some(e) => {
+                f_sum = e.summary
+                f_bud = fmt_budget(e)
+                f_routes = ux_core.u64_to_str(e.routes_count)
+                f_modal = "${ux_core.u64_to_str(e.modal_max_fields)} fields"
+                let es: str = ux_core.u64_to_str(e.errors)
+                let ws: str = ux_core.u64_to_str(e.warnings)
+                f_lint = "${es} errors / ${ws} warnings"
+                f_cli = e.cli_cmd
+                f_prev = e.preview_href
+                f_raw = e.raw_href
+            },
+            .None => {},
+        }
+    }
+    out.push_str("  <div id=\"arch-panel\" role=\"tabpanel\">\n")
+    out.push_str("    <p id=\"wb-summary\" style=\"color:var(--text-secondary);margin-bottom:12px;\">${ux_core.esc_html(f_sum)}</p>\n")
+    out.push_str("    <div class=\"spec-grid\">\n")
+    out.push_str("      <div class=\"spec-metric\"><span class=\"spec-label\">Nav / Panel / Min</span><span id=\"wb-budget\" class=\"spec-val\">${ux_core.esc_html(f_bud)}</span></div>\n")
+    out.push_str("      <div class=\"spec-metric\"><span class=\"spec-label\">Routes</span><span id=\"wb-routes\" class=\"spec-val\">${f_routes}</span></div>\n")
+    out.push_str("      <div class=\"spec-metric\"><span class=\"spec-label\">Modal Max</span><span id=\"wb-modal\" class=\"spec-val\">${ux_core.esc_html(f_modal)}</span></div>\n")
+    out.push_str("      <div class=\"spec-metric\"><span class=\"spec-label\">Strict Lint</span><span id=\"wb-linter\" class=\"spec-val spec-val-pass\">${ux_core.esc_html(f_lint)}</span></div>\n")
+    out.push_str("    </div>\n")
+    out.push_str("    <div class=\"cmd-box\" style=\"margin-top:12px;\"><code id=\"wb-cli\">${ux_core.esc_html(f_cli)}</code><button type=\"button\" class=\"control-btn\" data-copy-target=\"wb-cli\">Copy</button></div>\n")
+    out.push_str("    <div class=\"workbench-footer\" style=\"margin-top:12px;\">\n")
+    out.push_str("      <a id=\"wb-preview-link\" class=\"action-link action-link-primary\" href=\"${ux_core.esc_html(f_prev)}\">Open Interactive Wireframe</a>\n")
+    out.push_str("      <a id=\"wb-raw-link\" class=\"action-link\" href=\"${ux_core.esc_html(f_raw)}\">View Raw UX.md</a>\n")
+    out.push_str("    </div>\n  </div>\n</div>\n")
+    out.into_str_lossy()
+}
+
+pub fn render_directory_html(entries: view Vec<ShowcaseEntry>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("<section id=\"blueprints\" class=\"directory-section\" aria-labelledby=\"dir-heading\">\n")
+    out.push_str("  <div class=\"section-head\"><h2 id=\"dir-heading\">5 Validated Reference Blueprints</h2>")
+    out.push_str("<p>Every example is checked strictly by <code>ux.validate.main</code> during showcase build.</p></div>\n")
+    out.push_str("  <div class=\"table-wrap\"><table>\n")
+    out.push_str("    <thead><tr><th>Archetype</th><th>Preset</th><th class=\"num\">Routes</th><th class=\"num\">Left Nav</th><th class=\"num\">Modal Max</th><th>Lint</th><th>Artifacts</th></tr></thead>\n")
+    out.push_str("    <tbody>\n")
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries.get_view(i) {
+            .Some(e) => {
+                let eid: str = ux_core.esc_html(e.id)
+                let ep: str = ux_core.esc_html(e.preset)
+                let rt: str = ux_core.u64_to_str(e.routes_count)
+                let ln: str = ux_core.u64_to_str(e.left_nav_px)
+                let mm: str = ux_core.u64_to_str(e.modal_max_fields)
+                let es: str = ux_core.u64_to_str(e.errors)
+                let ws: str = ux_core.u64_to_str(e.warnings)
+                let ph: str = ux_core.esc_html(e.preview_href)
+                let rh: str = ux_core.esc_html(e.raw_href)
+                out.push_str("      <tr><td><strong>${eid}</strong></td><td><code>${ep}</code></td><td class=\"num\">${rt}</td><td class=\"num\">${ln}px</td><td class=\"num\">${mm}</td>")
+                out.push_str("<td style=\"color:var(--status-pass);font-family:var(--font-mono);\">PASS (${es}E/${ws}W)</td>")
+                out.push_str("<td style=\"display:flex;gap:8px;flex-wrap:wrap;\"><a class=\"action-link\" href=\"${ph}\">Wireframe</a><a class=\"action-link\" href=\"${rh}\">UX.md</a></td></tr>\n")
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    out.push_str("    </tbody>\n  </table></div>\n</section>\n")
+    out.into_str_lossy()
+}

@@ -1,0 +1,6 @@
+namespace ssn
+
+/// Package marker for SSN governance CLI and memory MCP server.
+pub fn version() -> str {
+    ssn_core.version()
+}

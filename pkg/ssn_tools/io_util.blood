@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools
+
+/// Result of invoking an external subprocess.
+pub struct ProcResult {
+    pub ok: bool,
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Writes UTF-8 text to stdout, ignoring broken pipe errors.
+pub fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+/// Writes UTF-8 line to stderr.
+pub fn write_stderr(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Reads a UTF-8 file, returning `.None` on missing or unreadable paths.
+pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Option<str> = try std.sys.Fs.read_text(path)
+    out
+}
+
+/// Writes UTF-8 text to `path`, creating parent directories when possible.
+pub fn write_ok(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = ssn_core.posix_dirname(path)
+    if dir != "" && dir != "." {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+    match (try std.sys.write_text(path, text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Checks whether a path exists on disk.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// Checks whether a path exists and is a directory.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => match st.kind { .Dir => true, _ => false },
+        .Err(_) => false,
+    }
+}
+
+/// Lists directory entries, returning an empty vector on error.
+pub fn list_opt(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => entries,
+        .Err(_) => Vec.new(),
+    }
+}
+
+/// Default directories skipped when walking the repository.
+pub fn default_skip_dirs() -> Vec<str> {
+    let s = Vec.new()
+    s.push(".git")
+    s.push("dist")
+    s.push("target")
+    s.push(".ai/.local")
+    s.push(".claude")
+    s.push(".codex")
+    s.push(".opencode")
+    s.push("node_modules")
+    s
+}
+
+/// Checks whether `target` equals an element of `items`.
+pub fn in_vec(items: Vec<str>, target: str) -> bool {
+    let i = 0u64
+    while i < items.len() {
+        if items[i] == target { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Recursively walks `root` returning sorted POSIX relative file paths.
+pub fn walk_files(root: str, skip_dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let stack: Vec<str> = Vec.new()
+    stack.push("")
+    while stack.len() > 0 {
+        let rel_dir = match (try stack.pop()) {
+            .Ok(d) => d,
+            .Err(_) => { break },
+        }
+        let full_dir = if rel_dir == "" { root } else { ssn_core.posix_join_norm(root, rel_dir) }
+        let entries = list_opt(full_dir)
+        let i = 0u64
+        while i < entries.len() {
+            let e = entries[i]
+            let rel = if rel_dir == "" { e.name.clone() } else { "${rel_dir}/${e.name}" }
+            match e.kind {
+                .Dir => {
+                    if !in_vec(skip_dirs, e.name) && !in_vec(skip_dirs, rel) {
+                        stack.push(rel)
+                    }
+                }
+                .File => { out.push(rel) }
+                _ => {}
+            }
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Runs a subprocess and captures exit status, stdout, and stderr.
+pub fn run_proc(program: str, args: Vec<str>) -> ProcResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i = i + 1
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Err(_) => ProcResult { ok: false, code: 127u8, stdout: "", stderr: "spawn failed" },
+        .Ok(o) => {
+            let code = match o.status {
+                .Code { code: c } => c,
+                _ => 1u8,
+            }
+            ProcResult { ok: code == 0u8, code: code, stdout: o.stdout, stderr: o.stderr }
+        }
+    }
+}
+
+/// Escapes a string as a double-quoted JSON string literal.
+pub fn json_str(raw: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("\"")
+    let i = 0u64
+    while i < raw.len() {
+        let ch = std.text.byte(raw, i)
+        if ch == 34u8 { b.push_str("\\\"") }
+        else if ch == 92u8 { b.push_str("\\\\") }
+        else if ch == 10u8 { b.push_str("\\n") }
+        else if ch == 13u8 { b.push_str("\\r") }
+        else if ch == 9u8 { b.push_str("\\t") }
+        else if ch < 32u8 { b.push_str(" ") }
+        else { b.push_byte(ch) }
+        i = i + 1
+    }
+    b.push_str("\"")
+    b.finish()
+}
+
+/// Encodes a vector of strings as a JSON array literal.
+pub fn json_str_array(items: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    let i = 0u64
+    while i < items.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_str(json_str(items[i]))
+        i = i + 1
+    }
+    b.push_str("]")
+    b.finish()
+}
+
+/// Returns true if `flag` appears in `args`.
+pub fn has_flag(args: Vec<str>, flag: str) -> bool {
+    in_vec(args, flag)
+}
+
+/// Returns the argument immediately following `flag`, if present.
+pub fn flag_val(args: Vec<str>, flag: str) -> Option<str> {
+    let i = 0u64
+    while i + 1 < args.len() {
+        if args[i] == flag { return .Some(args[i + 1].clone()) }
+        i = i + 1
+    }
+    .None
+}
+
+/// Returns true when `s` is an exact 40-character hexadecimal SHA.
+pub fn is_hex40(s: str) -> bool {
+    if s.len() != 40 { return false }
+    let i = 0u64
+    while i < 40 {
+        if !ssn_core.is_hex(std.text.byte(s, i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Trims matching surrounding single/double quotes or backticks.
+pub fn trim_quotes(raw: str) -> str {
+    let s = std.text.trim(raw)
+    if s.len() >= 2 {
+        let a = std.text.byte(s, 0)
+        let b = std.text.byte(s, s.len() - 1)
+        if (a == 34u8 && b == 34u8) || (a == 39u8 && b == 39u8) || (a == 96u8 && b == 96u8) {
+            return ssn_core.slice_bytes(s, 1, s.len() - 1)
+        }
+    }
+    s
+}
+
+/// Counts newline-delimited lines in `text` (matching `wc -l` semantics for LF files).
+pub fn count_lines(text: str) -> u64 {
+    if text == "" { return 0u64 }
+    let n = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if std.text.byte(text, i) == 10u8 { n = n + 1 }
+        i = i + 1
+    }
+    if std.text.byte(text, text.len() - 1) != 10u8 { n = n + 1 }
+    n
+}
+
+/// Returns CLI arguments (in Blood `std.os.args()` excludes the program name).
+pub fn cli_args() -> Vec<str> needs { std.sys.Env } {
+    std.os.args()
+}

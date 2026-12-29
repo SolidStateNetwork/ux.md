@@ -1,0 +1,6 @@
+namespace ux
+
+/// Package marker for UX.md CLI and MCP server.
+pub fn version() -> str {
+    ux_core.version()
+}

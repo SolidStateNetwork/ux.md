@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": ["AGENTS.md", ".ai/*.md"],
+  "mcp": {
+    "ssn-memory": {
+      "type": "local",
+      "command": ["blood", "run", "--read-only-store", "ssn.memory_mcp.main"],
+      "enabled": true
+    },
+    "ux-md": {
+      "type": "local",
+      "command": ["blood", "run", "--read-only-store", "ux.mcp.main"],
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.memory_mcp
+
+priv fn arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    match args.get_view(key) {
+        .Some(v) => match v { .Str { value } => value.clone(), .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn arg_i64(args: std.json.Value, key: str, fallback: i64) -> i64 {
+    match args.get_view(key) {
+        .Some(v) => match v {
+            .Number { value } => try { std.num.parse_i64(std.text.show(value))? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback },
+            .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn json_q(s: str) -> str {
+    ux_core.json_escape_str(s)
+}
+
+priv fn make_tool(name: str, desc: str, schema_raw: str) -> mcp.Tool {
+    let schema = match try mcp.Schema.parse(schema_raw) { .Ok(s) => s, .Err(_) => mcp.Schema.empty_object() }
+    mcp.Tool.new(name.clone(), desc.clone(), move schema)
+}
+
+/// Builds the 5-tool SSN memory MCP catalog.
+pub fn build_catalog() -> Result<mcp.Catalog, str> {
+    let tools: Vec<mcp.Tool> = Vec.new()
+    tools.push(make_tool("memory_save", "Save a sanitized create-only memory record.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"title\",\"body\"],\"properties\":{\"title\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}"))
+    tools.push(make_tool("memory_search", "Search active memories using SQLite FTS5 BM25 ranking.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}"))
+    tools.push(make_tool("memory_read", "Read a single memory record by its mem_* identifier.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}"))
+    tools.push(make_tool("instinct_upsert", "Confirm or contradict an atomic learned pattern candidate.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"trigger\",\"action\"],\"properties\":{\"id\":{\"type\":\"string\"},\"trigger\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"outcome\":{\"type\":\"string\"},\"evidence\":{\"type\":\"string\"}}}"))
+    tools.push(make_tool("memory_doctor", "Check bsqlite WAL health, FTS5 parity, and symlink boundaries.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}"))
+    match try mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools }) {
+        .Ok(c) => .Ok(c),
+        .Err(_) => .Err("Failed to construct MCP catalog"),
+    }
+}
+
+priv fn fmt_mem_json(m: ssn.MemoryRecord) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":"); b.push_str(json_q(m.id))
+    b.push_str(",\"kind\":"); b.push_str(json_q(m.kind))
+    b.push_str(",\"scope\":"); b.push_str(json_q(m.scope))
+    b.push_str(",\"title\":"); b.push_str(json_q(m.title))
+    b.push_str(",\"body\":"); b.push_str(json_q(m.body))
+    b.push_str(",\"status\":"); b.push_str(json_q(m.status)); b.push_str("}")
+    b.finish()
+}
+
+priv fn fmt_instinct_json(inst: ssn.InstinctRecord) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":"); b.push_str(json_q(inst.id))
+    b.push_str(",\"trigger\":"); b.push_str(json_q(inst.trigger))
+    b.push_str(",\"action\":"); b.push_str(json_q(inst.action))
+    b.push_str(",\"domain\":"); b.push_str(json_q(inst.domain))
+    b.push_str(",\"confidence\":"); b.push_str(std.text.show(inst.confidence))
+    b.push_str(",\"evidenceCount\":"); b.push_i64(inst.evidence_count); b.push_str("}")
+    b.finish()
+}
+
+/// Dispatches one MCP tool call against `db_target` (or `:memory:` when `mem_db` is supplied).
+pub fn dispatch_tool(mut db: bsqlite.Database, db_path: str, name: str, args_raw: str, harness: str) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock } {
+    let args = match try std.json.Value.parse(args_raw) {
+        .Ok(v) => v,
+        .Err(_) => { return mcp.Tool.Result.error("{\"error\":\"Invalid arguments JSON\"}") },
+    }
+    if name == "memory_save" {
+        let tags_json = match args.get_view("tags") { .Some(v) => std.text.show(v), .None => "[]" }
+        return match ssn.save_memory(mut db, arg_str(args, "kind", "note"), arg_str(args, "scope", "project"), arg_str(args, "title", ""), arg_str(args, "body", ""), tags_json, harness) {
+            .Ok(m) => mcp.Tool.Result.text(std.text.concat("{\"memory\":", std.text.concat(fmt_mem_json(m), "}"))),
+            .Err(e) => mcp.Tool.Result.error(std.text.concat("{\"error\":", std.text.concat(json_q(e), "}"))),
+        }
+    }
+    if name == "memory_search" {
+        let hits = ssn.search_memories(mut db, arg_str(args, "query", ""), arg_str(args, "kind", ""), arg_str(args, "scope", ""), arg_i64(args, "limit", 10i64))
+        let b = std.text.Builder.new()
+        b.push_str("{\"results\":[")
+        let i = 0u64
+        while i < hits.len() {
+            if i > 0u64 { b.push_str(",") }
+            let h = hits[i]
+            b.push_str("{\"id\":"); b.push_str(json_q(h.id)); b.push_str(",\"kind\":"); b.push_str(json_q(h.kind))
+            b.push_str(",\"title\":"); b.push_str(json_q(h.title)); b.push_str(",\"excerpt\":"); b.push_str(json_q(h.excerpt))
+            b.push_str(",\"score\":"); b.push_str(std.text.show(h.score)); b.push_str("}")
+            i = i + 1u64
+        }
+        b.push_str("]}")
+        return mcp.Tool.Result.text(b.finish())
+    }
+    if name == "memory_read" {
+        let id = arg_str(args, "id", "")
+        return match ssn.read_memory(mut db, id) {
+            .Some(m) => mcp.Tool.Result.text(std.text.concat("{\"memory\":", std.text.concat(fmt_mem_json(m), "}"))),
+            .None => mcp.Tool.Result.error(std.text.concat("{\"error\":", std.text.concat(json_q(std.text.concat("Memory not found: ", id)), "}"))),
+        }
+    }
+    if name == "instinct_upsert" {
+        return match ssn.upsert_instinct(mut db, arg_str(args, "id", ""), arg_str(args, "trigger", ""), arg_str(args, "action", ""), arg_str(args, "domain", "general"), arg_str(args, "outcome", "confirm")) {
+            .Ok(inst) => mcp.Tool.Result.text(std.text.concat("{\"instinct\":", std.text.concat(fmt_instinct_json(inst), "}"))),
+            .Err(e) => mcp.Tool.Result.error(std.text.concat("{\"error\":", std.text.concat(json_q(e), "}"))),
+        }
+    }
+    if name == "memory_doctor" {
+        let doc = ssn.get_memory_doctor(mut db, db_path)
+        let b = std.text.Builder.new()
+        b.push_str("{\"ok\":"); b.push_str(if doc.ok { "true" } else { "false" })
+        b.push_str(",\"dbPath\":"); b.push_str(json_q(doc.db_path))
+        b.push_str(",\"journalMode\":"); b.push_str(json_q(doc.journal_mode))
+        b.push_str(",\"integrityOk\":"); b.push_str(if doc.integrity_ok { "true" } else { "false" })
+        b.push_str(",\"ftsSynced\":"); b.push_str(if doc.fts_synced { "true" } else { "false" })
+        b.push_str(",\"memoryCount\":"); b.push_i64(doc.memory_count)
+        b.push_str(",\"instinctCount\":"); b.push_i64(doc.instinct_count); b.push_str("}")
+        return mcp.Tool.Result.text(b.finish())
+    }
+    mcp.Tool.Result.error("{\"error\":\"Unknown tool\"}")
+}
+
+/// Processes one raw JSON-RPC message string through `session`, returning outbound framed lines.
+pub fn step_session(mut session: mcp.Session, mut db: bsqlite.Database, db_path: str, msg_bytes: [u8], harness: str, use_content_length: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    match session.feed(msg_bytes) {
+        .Some(.CallTool { call }) => {
+            let res = dispatch_tool(mut db, db_path, call.name, call.arguments_raw, harness)
+            let _rs = session.reply_tool(call.id, res)
+        },
+        .Some(.Initialized { .. }) | .Some(.Cancelled { .. }) | .Some(.LogLevelChanged { .. })
+        | .Some(.ListResources { .. }) | .Some(.ReadResource { .. })
+        | .Some(.ListPrompts { .. }) | .Some(.GetPrompt { .. }) | .None => {},
+    }
+    let outbound = session.take_outbound()
+    let frames: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < outbound.len() {
+        let payload = outbound[i].bytes.to_str() ?? ""
+        if use_content_length {
+            let b = std.text.Builder.new()
+            b.push_str("Content-Length: "); b.push_u64(payload.len()); b.push_str("\r\n\r\n"); b.push_str(payload)
+            frames.push(b.finish())
+        } else {
+            frames.push(std.text.concat(payload, "\n"))
+        }
+        i = i + 1u64
+    }
+    frames
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i + 1u64 < buf.len() {
+        if i + 3u64 < buf.len() && buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' { return .Some((i, i + 4u64)) }
+        if buf[i] == '\n' && buf[i + 1u64] == '\n' { return .Some((i, i + 2u64)) }
+        i = i + 1u64
+    }
+    .None
+}
+priv fn consume_prefix(mut rx: std.bytes.Bytes, count: u64) {
+    let rem = rx.len() - count; let next = std.bytes.Bytes.with_capacity(rem)
+    if rem > 0u64 { next.push_bytes(rx.view_range(count, rx.len())) }
+    rx.clear(); if rem > 0u64 { rx.push_bytes(next.view_of()) }
+}
+priv fn starts_with_cl(buf: [u8]) -> bool {
+    if buf.len() < 15u64 { return false }
+    let head = std.bytes.Bytes.with_capacity(15u64); head.push_bytes(buf[0..15u64])
+    std.text.ascii_lower_str(head.to_str() ?? "") == "content-length:"
+}
+priv fn parse_cl_value(hdr: str) -> u64 {
+    let lines = ux_core.split_lines_lf(hdr); let i = 0u64
+    while i < lines.len() {
+        let s = std.text.trim(lines[i])
+        if std.text.starts_with(std.text.ascii_lower_str(s), "content-length:") {
+            let v = std.text.trim(ssn_core.slice_bytes(s, 15u64, s.len()))
+            return try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+priv fn write_frames(out: Vec<str>) needs { std.sys.Stdio } {
+    let i = 0u64; while i < out.len() { let _w = try std.sys.Stdio.write_out(std.bytes.of_str(out[i]).view_of()); i = i + 1u64 }
+}
+
+/// Reads stdin supporting both JSONL (`\n`) and LSP/MCP `Content-Length:` framing, writing 0 bytes to stderr.
+pub fn run_stdio_server(target: str, harness: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let catalog = match build_catalog() { .Ok(c) => c, .Err(_) => { return } }
+    let session = match try mcp.Session.new(mcp.Session.Config.new("ssn-memory-mcp", "1.0.0"), catalog) { .Ok(s) => s, .Err(_) => { return } }
+    let db = match ssn.open_memory_db(target, true) { .Ok(.Some(d)) => d, .Ok(.None) | .Err(_) => { return } }
+    let (db_path, _) = match ssn.resolve_memory_db_path(target) { .Ok(p) => p, .Err(_) => (target.clone(), "") }
+    let rx = std.bytes.Bytes.new(); let buf = std.bytes.Bytes.new(); let cl_mode = false
+    loop {
+        buf.clear()
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            let tail = std.text.trim(rx.to_str() ?? "")
+            if tail != "" && !starts_with_cl(rx.view_of()) { write_frames(step_session(mut session, mut db, db_path, std.bytes.of_str(tail).view_of(), harness, cl_mode)) }
+            break
+        }
+        rx.push_bytes(buf.view_range(0u64, n))
+        while rx.len() > 0u64 {
+            if starts_with_cl(rx.view_of()) {
+                let Some((hend, bstart)) = find_header_end(rx.view_of()) else { break }
+                let hdr = std.bytes.Bytes.with_capacity(hend); hdr.push_bytes(rx.view_range(0u64, hend))
+                let cl_len = parse_cl_value(hdr.to_str() ?? "")
+                if cl_len == 0u64 || cl_len > 1048576u64 { consume_prefix(mut rx, bstart) }
+                else if rx.len() < bstart + cl_len { break }
+                else {
+                    cl_mode = true
+                    let body = std.bytes.Bytes.with_capacity(cl_len); body.push_bytes(rx.view_range(bstart, bstart + cl_len))
+                    consume_prefix(mut rx, bstart + cl_len)
+                    write_frames(step_session(mut session, mut db, db_path, body.view_of(), harness, true))
+                }
+            } else {
+                let v = rx.view_of(); let end = 0u64; let found = false
+                while end < v.len() && !found { if v[end] == '\n' { found = true } else { end = end + 1u64 } }
+                if !found { break }
+                let line = std.bytes.Bytes.with_capacity(end); if end > 0u64 { line.push_bytes(rx.view_range(0u64, end)) }
+                consume_prefix(mut rx, end + 1u64)
+                let s = std.text.trim(line.to_str() ?? "")
+                if s != "" { write_frames(step_session(mut session, mut db, db_path, std.bytes.of_str(s).view_of(), harness, cl_mode)) }
+            }
+        }
+    }
+    db.close()
+}
+
+/// Stdio MCP server entrypoint (`ssn.memory_mcp.main`). Writes zero bytes to stderr.
+pub fn main() {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("SSN_MEMORY_ROOT") ?? ssn.resolve_cwd()
+        let harness = std.sys.Env.var("SSN_MEMORY_HARNESS") ?? "ssn"
+        run_stdio_server(root, harness)
+    }
+}

@@ -1,0 +1,121 @@
+name: UX.md Spec & Linter CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Blood Workspace, Governance, Examples, CLI, MCP & Showcase
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood v0.0.26 toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.blood/toolchains/v0.0.26
+          key: blood-v0.0.26-${{ runner.os }}-${{ runner.arch }}-v2
+
+      - name: Install Blood v0.0.26 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_VER="0.0.26"
+          TARGET="linux-x86_64"
+          EXPECTED_SHA="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+          INSTALL_DIR="$HOME/.blood/toolchains/v${BLOOD_VER}"
+          if [ ! -x "${INSTALL_DIR}/blood" ]; then
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "$TMP_DIR"' EXIT
+            ARCHIVE="blood-${BLOOD_VER}-${TARGET}.tar.gz"
+            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+            echo "${EXPECTED_SHA}  ${TMP_DIR}/${ARCHIVE}" | sha256sum -c -
+            rm -rf "$INSTALL_DIR"
+            mkdir -p "$INSTALL_DIR"
+            tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check, lint, and test Blood workspace
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check --frozen
+          blood lint
+          blood test --all-reaching
+
+      - name: Run SolidStateNetwork governance, seam, routing, and dependency/CI audits
+        run: |
+          set -euo pipefail
+          blood run --read-only-store ssn.gov.main
+          blood run --read-only-store ssn_tools.seam.main -- --strict
+          blood run --read-only-store ssn_tools.routing.main
+          blood run --read-only-store ssn_tools.deps_ci.main -- --strict
+
+      - name: Validate all 5 reference UX.md blueprints (--strict)
+        run: |
+          set -euo pipefail
+          for ex in examples/*/UX.md; do
+            blood run --read-only-store ux.cli.main -- validate "$ex" --strict
+          done
+
+      - name: Smoke-test CLI (init, validate, scaffold + blood check, extract, generate, preview, diff)
+        run: |
+          set -euo pipefail
+          blood run --read-only-store ux.cli.main -- --version
+          blood run --read-only-store ux.cli.main -- generate --list-presets
+          blood run --read-only-store ux.cli.main -- init --preset linear --project "CI Linear Preset" --output /tmp/preset-UX.md
+          blood run --read-only-store ux.cli.main -- validate /tmp/preset-UX.md --strict
+          mkdir -p /tmp/ux-primitives-pkg
+          blood run --read-only-store ux.cli.main -- scaffold /tmp/preset-UX.md --out-dir /tmp/ux-primitives-pkg
+          test -f /tmp/ux-primitives-pkg/ux_tokens.blood
+          test -f /tmp/ux-primitives-pkg/app_shell.blood
+          test -f /tmp/ux-primitives-pkg/page_header.blood
+          test -f /tmp/ux-primitives-pkg/page_section.blood
+          test -f /tmp/ux-primitives-pkg/data_state_boundary.blood
+          cat > /tmp/ux-primitives-pkg/package.blood << 'EOF'
+          Package {
+              name: "ux_primitives_smoke"
+              src: "."
+              caps: []
+          }
+          EOF
+          (cd /tmp/ux-primitives-pkg && blood check && blood lint)
+          blood run --read-only-store ux.cli.main -- extract . --output /tmp/ux-scan.json
+          blood run --read-only-store ux.cli.main -- generate --from-scan /tmp/ux-scan.json --project "CI Test Project" --output /tmp/generated-UX.md
+          blood run --read-only-store ux.cli.main -- validate /tmp/generated-UX.md --strict
+          blood run --read-only-store ux.cli.main -- preview /tmp/generated-UX.md --output /tmp/ux-preview.html
+          blood run --read-only-store ux.cli.main -- diff examples/b2b-saas-workspace/UX.md /tmp/generated-UX.md --json
+
+      - name: Smoke-test both stdio MCP servers (ux-md and ssn-memory)
+        run: |
+          set -euo pipefail
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"resources/list"}\n{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ux_validate","arguments":{"file":"examples/b2b-saas-workspace/UX.md","strict":true}}}\n{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ux_scaffold","arguments":{"file":"examples/b2b-saas-workspace/UX.md","out_dir":"/tmp/mcp-primitives"}}}\n' | blood run --read-only-store ux.mcp.main > /tmp/mcp-ux-out.jsonl 2> /tmp/mcp-ux-err.log
+          test ! -s /tmp/mcp-ux-err.log
+          grep -q '"ux_scaffold"' /tmp/mcp-ux-out.jsonl
+          grep -q 'ux-md.schema.json' /tmp/mcp-ux-out.jsonl
+          grep -q 'PASS: Scaffolded 5 UX.md Blood layout primitive' /tmp/mcp-ux-out.jsonl
+          ! grep -q '"isError":true' /tmp/mcp-ux-out.jsonl
+          SSN_MEMORY_ROOT=/tmp/ssn-ci-mem bash -c 'printf "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"1.0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n" | blood run --read-only-store ssn.memory_mcp.main > /tmp/mcp-mem-out.jsonl 2> /tmp/mcp-mem-err.log'
+          test ! -s /tmp/mcp-mem-err.log
+          grep -q '"memory_search"' /tmp/mcp-mem-out.jsonl
+          rm -rf /tmp/ssn-ci-mem /tmp/mcp-primitives /tmp/ux-primitives-pkg
+
+      - name: Build static interactive HTML showcase
+        run: |
+          set -euo pipefail
+          blood run --read-only-store ux.showcase.main
+          test -f dist/index.html

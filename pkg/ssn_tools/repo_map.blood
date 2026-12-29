@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.repo_map
+
+/// Snapshot of workspace manifests, governance docs, workflows, skills, and tree.
+pub struct RepoMap {
+    pub root: str,
+    pub manifests: Vec<str>,
+    pub governance: Vec<str>,
+    pub workflows: Vec<str>,
+    pub skills: Vec<str>,
+    pub tree: Vec<str>,
+}
+
+/// Maps Blood manifests, governance docs, workflows, bundled skills, and repo tree.
+pub fn build_map(root: str) -> RepoMap needs { std.sys.Fs } {
+    let manifests: Vec<str> = Vec.new()
+    let governance: Vec<str> = Vec.new()
+    let workflows: Vec<str> = Vec.new()
+    let skills: Vec<str> = Vec.new()
+    let tree: Vec<str> = Vec.new()
+
+    if ssn_tools.path_exists(ssn_core.posix_join_norm(root, "workspace.blood")) {
+        manifests.push("workspace.blood")
+    }
+    if ssn_tools.path_exists(ssn_core.posix_join_norm(root, "package.lock")) {
+        manifests.push("package.lock")
+    }
+    let pkg_entries = ssn_tools.list_opt(ssn_core.posix_join_norm(root, "pkg"))
+    let i = 0u64
+    while i < pkg_entries.len() {
+        let e = pkg_entries[i]
+        let rel = "pkg/${e.name}/package.blood"
+        if ssn_tools.path_exists(ssn_core.posix_join_norm(root, rel)) {
+            manifests.push(rel)
+        }
+        i = i + 1
+    }
+
+    let gov_candidates = Vec.new()
+    gov_candidates.push("AGENTS.md")
+    gov_candidates.push("CLAUDE.md")
+    gov_candidates.push("GEMINI.md")
+    gov_candidates.push("README.md")
+    gov_candidates.push("opencode.json")
+    i = 0
+    while i < gov_candidates.len() {
+        let c = gov_candidates[i]
+        if ssn_tools.path_exists(ssn_core.posix_join_norm(root, c)) {
+            governance.push(c.clone())
+        }
+        i = i + 1
+    }
+
+    let wf_entries = ssn_tools.list_opt(ssn_core.posix_join_norm(root, ".github/workflows"))
+    i = 0
+    while i < wf_entries.len() {
+        let name = wf_entries[i].name
+        if std.text.ends_with(name, ".yml") || std.text.ends_with(name, ".yaml") {
+            workflows.push(".github/workflows/${name}")
+        }
+        i = i + 1
+    }
+
+    let sk_entries = ssn_tools.list_opt(ssn_core.posix_join_norm(root, ".agents/skills"))
+    i = 0
+    while i < sk_entries.len() {
+        let e = sk_entries[i]
+        if std.text.starts_with(e.name, "ssn-") {
+            match e.kind {
+                .Dir => { skills.push(".agents/skills/${e.name}") }
+                _ => {}
+            }
+        }
+        i = i + 1
+    }
+
+    let all_files = ssn_tools.walk_files(root, ssn_tools.default_skip_dirs())
+    i = 0
+    while i < all_files.len() {
+        if i < 200 { tree.push(all_files[i].clone()) }
+        i = i + 1
+    }
+
+    RepoMap {
+        root: root.clone(),
+        manifests: manifests,
+        governance: governance,
+        workflows: workflows,
+        skills: skills,
+        tree: tree,
+    }
+}
+
+/// Formats a `RepoMap` as JSON or readable text.
+pub fn format_map(m: RepoMap, as_json: bool) -> str {
+    let b = std.text.Builder.new()
+    if as_json {
+        b.push_str("{\"root\":")
+        b.push_str(ssn_tools.json_str(m.root))
+        b.push_str(",\"manifests\":")
+        b.push_str(ssn_tools.json_str_array(m.manifests))
+        b.push_str(",\"governance\":")
+        b.push_str(ssn_tools.json_str_array(m.governance))
+        b.push_str(",\"workflows\":")
+        b.push_str(ssn_tools.json_str_array(m.workflows))
+        b.push_str(",\"skills\":")
+        b.push_str(ssn_tools.json_str_array(m.skills))
+        b.push_str(",\"tree\":")
+        b.push_str(ssn_tools.json_str_array(m.tree))
+        b.push_str("}\n")
+        return b.finish()
+    }
+    b.push_str("Repo map: manifests=")
+    b.push_u64(m.manifests.len())
+    b.push_str(" governance=")
+    b.push_u64(m.governance.len())
+    b.push_str(" workflows=")
+    b.push_u64(m.workflows.len())
+    b.push_str(" skills=")
+    b.push_u64(m.skills.len())
+    b.push_str(" files=")
+    b.push_u64(m.tree.len())
+    b.push_str("\n")
+    let i = 0u64
+    b.push_str("Manifests:\n")
+    while i < m.manifests.len() { b.push_str("  "); b.push_str(m.manifests[i]); b.push_str("\n"); i = i + 1 }
+    i = 0
+    b.push_str("Governance:\n")
+    while i < m.governance.len() { b.push_str("  "); b.push_str(m.governance[i]); b.push_str("\n"); i = i + 1 }
+    i = 0
+    b.push_str("Workflows:\n")
+    while i < m.workflows.len() { b.push_str("  "); b.push_str(m.workflows[i]); b.push_str("\n"); i = i + 1 }
+    i = 0
+    b.push_str("Skills:\n")
+    while i < m.skills.len() { b.push_str("  "); b.push_str(m.skills[i]); b.push_str("\n"); i = i + 1 }
+    b.finish()
+}
+
+/// Entrypoint for `ssn_tools.repo_map.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = ssn_tools.cli_args()
+    let root = match ssn_tools.flag_val(args, "--root") { .Some(r) => r, .None => "." }
+    let as_json = ssn_tools.has_flag(args, "--json")
+    ssn_tools.write_stdout(format_map(build_map(root), as_json))
+}

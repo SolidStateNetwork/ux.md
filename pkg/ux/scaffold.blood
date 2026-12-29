@@ -1,0 +1,62 @@
+namespace ux
+
+// Scaffold generator writing the 5 pure Blood UX layout primitive modules.
+
+pub struct ScaffoldReport {
+    pub ok: bool,
+    pub files_written: Vec<str>,
+    pub message: str,
+}
+
+pub fn scaffold_from_file(file_path: str, out_dir: str) -> ScaffoldReport needs { std.sys.Fs } {
+    let raw: str = match read_text_opt(file_path) {
+        .Some(s) => s,
+        .None => {
+            return ScaffoldReport {
+                ok: false,
+                files_written: Vec.new(),
+                message: "UX specification file not found: ${file_path}",
+            }
+        },
+    }
+    let fm: ux_core.FrontmatterResult = ux_core.parse_frontmatter(raw)
+    let files: Vec<ux_core.GeneratedFile> = ux_core.generate_scaffold_files(fm.config)
+    let written: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < files.len() {
+        match files.get_view(i) {
+            .Some(gf) => {
+                let target: str = join_path(out_dir, gf.name)
+                match write_text_file(target, gf.content) {
+                    .Some(err) => {
+                        return ScaffoldReport { ok: false, files_written: written, message: err }
+                    },
+                    .None => written.push(target),
+                }
+            },
+            .None => {},
+        }
+        i = i + 1
+    }
+    let count_str: str = ux_core.u64_to_str(written.len())
+    ScaffoldReport {
+        ok: true,
+        files_written: written,
+        message: "PASS: Scaffolded ${count_str} UX.md Blood layout primitive file(s) into ${out_dir}",
+    }
+}
+
+pub fn run_scaffold_cli(args: view Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vflags: Vec<str> = Vec.new()
+    vflags.push("--out-dir")
+    let pos: Vec<str> = positional_args(args, vflags)
+    let file_path: str = if pos.len() > 0 { ux_core.str_at(pos, 0) } else { "UX.md" }
+    let out_dir: str = match flag_value(args, "--out-dir") { .Some(d) => d, .None => "src/ux" }
+    let rep: ScaffoldReport = scaffold_from_file(file_path, out_dir)
+    if !rep.ok {
+        println_err("ERROR: ${rep.message}")
+        return 1
+    }
+    println_out(rep.message)
+    0
+}

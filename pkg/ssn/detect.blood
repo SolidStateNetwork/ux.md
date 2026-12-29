@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Result of inspecting a repository for Blood-native project markers.
+pub struct StackDetection {
+    pub stacks: Vec<str>,
+    pub ui_packages: Vec<str>,
+    pub has_workspace_blood: bool,
+    pub blood_file_count: u64,
+}
+
+/// Supported stack packs (100% Blood-only).
+pub fn supported_stacks() -> Vec<str> {
+    ["blood"]
+}
+
+/// Recognized Blood UI package dependencies.
+pub fn blood_ui_packages() -> Vec<str> {
+    ["ui", "ui.web", "tui", "motion"]
+}
+
+/// Scans a `package.blood` manifest text for recognized Blood UI package deps.
+priv fn collect_ui_deps(manifest: str, mut found: Vec<str>) {
+    let ui_pkgs = blood_ui_packages()
+    let i = 0u64
+    while i < ui_pkgs.len() {
+        let pkg = ui_pkgs[i]
+        let needle = std.text.concat("\"", std.text.concat(pkg, "\""))
+        if std.text.contains(manifest, needle) && !vec_has_str(found, pkg) {
+            found.push(pkg.clone())
+        }
+        i = i + 1u64
+    }
+}
+
+/// Detects whether `root` is a Blood workspace/package and which UI packages it uses.
+pub fn detect_project_stack(root: str) -> StackDetection needs { std.sys.Fs } {
+    let has_ws = path_exists(join_path(root, "workspace.blood"))
+    let has_pkg = path_exists(join_path(root, "package.blood"))
+    let ui_found: Vec<str> = Vec.new()
+    let blood_count = 0u64
+
+    if has_pkg {
+        match read_text_safe(join_path(root, "package.blood"), 262144u64) {
+            .Some(txt) => collect_ui_deps(txt, mut ui_found),
+            .None => {},
+        }
+    }
+
+    let walk = walk_tree(root, "", 1u8)
+    let i = 0u64
+    while i < walk.files.len() {
+        let rel = walk.files[i]
+        if file_ext_lower(rel) == ".blood" {
+            blood_count = blood_count + 1u64
+            if ssn_core.posix_basename(rel) == "package.blood" {
+                match read_text_safe(join_path(root, rel), 262144u64) {
+                    .Some(txt) => collect_ui_deps(txt, mut ui_found),
+                    .None => {},
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let stacks: Vec<str> = Vec.new()
+    if has_ws || has_pkg || blood_count > 0u64 {
+        stacks.push("blood")
+    }
+    StackDetection {
+        stacks: stacks,
+        ui_packages: ui_found,
+        has_workspace_blood: has_ws,
+        blood_file_count: blood_count,
+    }
+}
+
+/// Normalizes a `--stack` specification strictly to Blood-only packs.
+/// Rejects legacy stack identifiers (`ts`, `py`, `go`, `rs`, etc.) with an error string.
+pub fn normalize_stacks(root: str, spec: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let clean = std.text.ascii_lower_str(std.text.trim(spec))
+    if clean == "" || clean == "auto" {
+        return .Ok(detect_project_stack(root).stacks)
+    }
+    if clean == "none" {
+        return .Ok(Vec.new())
+    }
+    let parts = std.text.split(clean, ",")
+    let has_blood = false
+    let i = 0u64
+    while i < parts.len() {
+        let tok = std.text.trim(parts[i])
+        if tok == "" { i = i + 1u64; continue }
+        if tok == "none" { return .Ok(Vec.new()) }
+        if tok == "auto" { return .Ok(detect_project_stack(root).stacks) }
+        if tok == "all" || tok == "*" || tok == "blood" {
+            has_blood = true
+        } else {
+            return .Err(std.text.concat("Unsupported stack pack \"", std.text.concat(tok, "\". Expected: blood (auto|none|all)")))
+        }
+        i = i + 1u64
+    }
+    let out: Vec<str> = Vec.new()
+    if has_blood { out.push("blood") }
+    .Ok(out)
+}

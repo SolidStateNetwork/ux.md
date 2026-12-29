@@ -1,0 +1,38 @@
+namespace ux
+
+// Structural UX.md diff runner comparing two specification files.
+
+pub fn diff_files(old_path: str, new_path: str, as_json: bool) -> (bool, str) needs { std.sys.Fs } {
+    let before: str = match read_text_opt(old_path) {
+        .Some(s) => s,
+        .None => { return (false, "Baseline UX.md not found: ${old_path}") },
+    }
+    let after: str = match read_text_opt(new_path) {
+        .Some(s) => s,
+        .None => { return (false, "Updated UX.md not found: ${new_path}") },
+    }
+    let d: ux_core.UxDiff = ux_core.diff_documents(before, after)
+    let out: str = if as_json {
+        ux_core.format_diff_json(d)
+    } else {
+        ux_core.format_diff_text(old_path, new_path, d)
+    }
+    (true, out)
+}
+
+pub fn run_diff_cli(args: view Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let as_json: bool = has_flag(args, "--json")
+    let vflags: Vec<str> = Vec.new()
+    let pos: Vec<str> = positional_args(args, vflags)
+    if pos.len() < 2 {
+        println_err("Usage: ux-md diff <old-UX.md> <new-UX.md> [--json]")
+        return 1
+    }
+    let (ok, output) = diff_files(ux_core.str_at(pos, 0), ux_core.str_at(pos, 1), as_json)
+    if !ok {
+        println_err("ERROR: ${output}")
+        return 1
+    }
+    println_out(output)
+    0
+}

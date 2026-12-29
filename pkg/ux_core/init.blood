@@ -1,0 +1,6 @@
+namespace ux_core
+
+/// Package marker for pure UX.md core domain logic.
+pub fn version() -> str {
+    "1.0.0"
+}

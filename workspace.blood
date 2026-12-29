@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: ["pkg/ux_core", "pkg/ux", "pkg/ssn_core", "pkg/ssn", "pkg/ssn_tools"]
+}

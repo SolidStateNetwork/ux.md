@@ -1,0 +1,239 @@
+namespace ux_core
+
+// YAML frontmatter parser and typed configuration extraction for UX.md v1.0.
+
+pub fn extract_fm_str(fm: str, key: str, fallback: str) -> str {
+    let lines: Vec<str> = split_lines_lf(fm)
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = std.text.trim_start(str_at(lines, i))
+        if std.text.starts_with(t, key) {
+            let rest: str = std.text.trim_start(slice_str(t, std.text.len(key), std.text.len(t)))
+            if std.text.starts_with(rest, ":") {
+                let raw_val: str = strip_quotes(slice_str(rest, 1, std.text.len(rest)))
+                if std.text.len(raw_val) > 0 {
+                    return raw_val
+                }
+            }
+        }
+        i = i + 1
+    }
+    fallback.clone()
+}
+
+pub fn extract_fm_u64_opt(fm: str, key: str) -> Option<u64> {
+    let lines: Vec<str> = split_lines_lf(fm)
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = std.text.trim_start(str_at(lines, i))
+        if std.text.starts_with(t, key) {
+            let rest: str = std.text.trim_start(slice_str(t, std.text.len(key), std.text.len(t)))
+            if std.text.starts_with(rest, ":") {
+                let val_s: str = std.text.trim_start(slice_str(rest, 1, std.text.len(rest)))
+                let end: u64 = 0
+                while end < std.text.len(val_s) && is_digit_byte(std.text.byte(val_s, end)) {
+                    end = end + 1
+                }
+                if end > 0 {
+                    let digits: str = slice_str(val_s, 0, end)
+                    let parsed: Option<u64> = try { .Some(std.text.parse_u64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    return parsed
+                }
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn extract_fm_u64(fm: str, key: str, fallback: u64) -> u64 {
+    match extract_fm_u64_opt(fm, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn split_frontmatter_block(raw: str) -> (bool, str, str) {
+    let lines: Vec<str> = split_lines_lf(raw)
+    if lines.len() < 2 || std.text.trim_end(str_at(lines, 0)) != "---" {
+        return (false, "", raw.clone())
+    }
+    let end_idx: Option<u64> = .None
+    let i: u64 = 1
+    while i < lines.len() {
+        if std.text.trim_end(str_at(lines, i)) == "---" {
+            end_idx = .Some(i)
+            break
+        }
+        i = i + 1
+    }
+    match end_idx {
+        .None => (false, "", raw.clone()),
+        .Some(ei) => {
+            let fm_lines: Vec<str> = Vec.new()
+            let j: u64 = 1
+            while j < ei {
+                fm_lines.push(str_at(lines, j))
+                j = j + 1
+            }
+            let body_lines: Vec<str> = Vec.new()
+            let k: u64 = ei + 1
+            while k < lines.len() {
+                body_lines.push(str_at(lines, k))
+                k = k + 1
+            }
+            (true, join_str_vec(fm_lines, "\n"), join_str_vec(body_lines, "\n"))
+        },
+    }
+}
+
+priv fn has_top_level_key(fm: str, key: str) -> bool {
+    let lines: Vec<str> = split_lines_lf(fm)
+    let i: u64 = 0
+    while i < lines.len() {
+        let ln: str = str_at(lines, i)
+        if std.text.starts_with(ln, key) {
+            let rest: str = std.text.trim_start(slice_str(ln, std.text.len(key), std.text.len(ln)))
+            if std.text.starts_with(rest, ":") {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn extract_primitives(fm: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let lines: Vec<str> = split_lines_lf(fm)
+    let in_prims: bool = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let ln: str = str_at(lines, i)
+        let t: str = std.text.trim(ln)
+        if std.text.starts_with(ln, "layout_primitives:") {
+            in_prims = true
+        } else if in_prims {
+            if std.text.starts_with(t, "-") {
+                let item: str = strip_quotes(slice_str(t, 1, std.text.len(t)))
+                if std.text.len(item) > 0 { out.push(item) }
+            } else if std.text.len(t) > 0 && !std.text.starts_with(ln, " ") && !std.text.starts_with(ln, "\t") {
+                in_prims = false
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn extract_collapse_rules(fm: str) -> Vec<CollapseRule> {
+    let rules: Vec<CollapseRule> = Vec.new()
+    let lines: Vec<str> = split_lines_lf(fm)
+    let in_cp: bool = false
+    let cur_panel: str = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = std.text.trim(str_at(lines, i))
+        if std.text.starts_with(t, "collapse_priority:") {
+            in_cp = true
+        } else if in_cp {
+            if std.text.starts_with(t, "- panel:") {
+                cur_panel = strip_quotes(slice_str(t, 8, std.text.len(t)))
+            } else if std.text.starts_with(t, "panel:") {
+                cur_panel = strip_quotes(slice_str(t, 6, std.text.len(t)))
+            } else if std.text.starts_with(t, "below_px:") {
+                let px_s: str = std.text.trim(slice_str(t, 9, std.text.len(t)))
+                let px: u64 = try { std.text.parse_u64(px_s)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+                if px > 0 {
+                    rules.push(CollapseRule { panel: cur_panel.clone(), below_px: px })
+                }
+            } else if std.text.starts_with(str_at(lines, i), "z_index_scale:") || std.text.starts_with(str_at(lines, i), "thresholds:") {
+                in_cp = false
+            }
+        }
+        i = i + 1
+    }
+    rules
+}
+
+priv fn check_yaml_strict(fm: str) -> Option<str> {
+    let opts: yaml.Options = yaml.Options { allow_duplicate_keys: false }
+    let r: Option<str> = try {
+        let _doc: yaml.Doc = yaml.Doc.parse_with(fm, opts)?
+        .None
+    } catch {
+        yaml.Error { .. } => .Some("Invalid YAML frontmatter or duplicate key detected.")
+    }
+    r
+}
+
+pub fn parse_frontmatter(raw: str) -> FrontmatterResult {
+    let (has_fm, fm, body) = split_frontmatter_block(raw)
+    let missing: Vec<str> = Vec.new()
+    let missing_z: Vec<str> = Vec.new()
+    if !has_fm {
+        return FrontmatterResult {
+            has_frontmatter: false, raw_yaml: "", body: raw.clone(),
+            missing_keys: missing, missing_z_keys: missing_z,
+            yaml_error: .None, config: default_ux_config(),
+        }
+    }
+    let req: [str; 11] = [
+        "spec_version", "project", "platform_profile", "archetype", "token_source",
+        "scroll_owner", "breakpoints", "shell_budget", "z_index_scale", "thresholds", "layout_primitives",
+    ]
+    let i: u64 = 0
+    while i < 11 {
+        if !has_top_level_key(fm, req[i]) { missing.push(req[i].clone()) }
+        i = i + 1
+    }
+    let z_keys: [str; 8] = ["base", "sticky", "navigation", "drawer", "modal", "popover", "toast", "tooltip"]
+    let j: u64 = 0
+    while j < 8 {
+        match extract_fm_u64_opt(fm, z_keys[j]) {
+            .None => missing_z.push(z_keys[j].clone()),
+            .Some(_) => {},
+        }
+        j = j + 1
+    }
+    let cfg: UxConfig = UxConfig {
+        spec_version: extract_fm_str(fm, "spec_version", "1.0"),
+        project: extract_fm_str(fm, "project", "Untitled Project"),
+        platform_profile: extract_fm_str(fm, "platform_profile", "web-app"),
+        archetype: extract_fm_str(fm, "archetype", "b2b-saas-workspace"),
+        token_source: extract_fm_str(fm, "token_source", "standalone"),
+        scroll_owner: extract_fm_str(fm, "scroll_owner", "inner-canvas"),
+        breakpoints: Breakpoints {
+            mobile_max: extract_fm_u64(fm, "mobile_max", 767),
+            tablet_max: extract_fm_u64(fm, "tablet_max", 1023),
+            desktop_min: extract_fm_u64(fm, "desktop_min", 1280),
+        },
+        shell_budget: ShellBudget {
+            desktop_viewport: extract_fm_u64(fm, "desktop_viewport", 1280),
+            left_nav_px: extract_fm_u64(fm, "left_nav_px", 240),
+            right_panel_px: extract_fm_u64(fm, "right_panel_px", 0),
+            outer_padding_px: extract_fm_u64(fm, "outer_padding_px", 48),
+            content_min_px: extract_fm_u64(fm, "content_min_px", 720),
+            collapse_priority: extract_collapse_rules(fm),
+        },
+        z_index_scale: ZIndexScale {
+            base: extract_fm_u64(fm, "base", 0), sticky: extract_fm_u64(fm, "sticky", 10),
+            navigation: extract_fm_u64(fm, "navigation", 20), drawer: extract_fm_u64(fm, "drawer", 30),
+            modal: extract_fm_u64(fm, "modal", 40), popover: extract_fm_u64(fm, "popover", 50),
+            toast: extract_fm_u64(fm, "toast", 60), tooltip: extract_fm_u64(fm, "tooltip", 70),
+        },
+        thresholds: Thresholds {
+            modal_max_fields: extract_fm_u64(fm, "modal_max_fields", 4),
+            no_spinner_below_ms: extract_fm_u64(fm, "no_spinner_below_ms", 150),
+            skeleton_min_ms: extract_fm_u64(fm, "skeleton_min_ms", 150),
+            toast_auto_dismiss_ms: extract_fm_u64(fm, "toast_auto_dismiss_ms", 4000),
+            min_touch_target_px: extract_fm_u64(fm, "min_touch_target_px", 44),
+        },
+        layout_primitives: extract_primitives(fm),
+    }
+    FrontmatterResult {
+        has_frontmatter: true, raw_yaml: fm, body: body,
+        missing_keys: missing, missing_z_keys: missing_z,
+        yaml_error: check_yaml_strict(fm), config: cfg,
+    }
+}

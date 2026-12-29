@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn.gov
+
+/// Checks whether a subagent tier string is valid.
+pub fn is_valid_tier(t: str) -> bool {
+    t == "fast" || t == "balanced" || t == "deep"
+}
+
+priv fn is_binary_ext(ext: str) -> bool {
+    ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".webp"
+        || ext == ".ico" || ext == ".woff" || ext == ".woff2" || ext == ".ttf" || ext == ".otf"
+        || ext == ".pdf" || ext == ".zip" || ext == ".wasm" || ext == ".sqlite" || ext == ".db"
+}
+
+priv fn is_code_ext(ext: str) -> bool {
+    ext == ".blood" || ext == ".sh" || ext == ".c" || ext == ".h" || ext == ".cpp"
+}
+
+/// Appends errors and warnings from an `AuditResult` into accumulator vectors.
+pub fn absorb(res: ssn.AuditResult, mut errors: Vec<str>, mut warnings: Vec<str>) {
+    let i = 0u64
+    while i < res.errors.len() { errors.push(res.errors[i].clone()); i = i + 1u64 }
+    let j = 0u64
+    while j < res.warnings.len() { warnings.push(res.warnings[j].clone()); j = j + 1u64 }
+}
+
+/// Validates `.ai/06-*.md` role contract documents.
+pub fn check_role_contracts(root: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let ai_dir = ssn.join_path(root, ".ai")
+    if !ssn.is_real_dir(ai_dir) { return }
+    let entries = try { std.sys.Fs.list(ai_dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if std.text.starts_with(name, "06-") && std.text.ends_with(name, ".md") {
+            let role = ssn_core.slice_bytes(name, 3u64, name.len() - 3u64)
+            let rel = std.text.concat(".ai/", name)
+            match ssn.read_text_safe(ssn.join_path(root, rel), 524288u64) {
+                .Some(raw) => {
+                    let errs = ssn_core.validate_role_contract_doc(role, raw, rel)
+                    let k = 0u64
+                    while k < errs.len() { errors.push(errs[k].clone()); k = k + 1u64 }
+                },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Verifies `.gitignore` excludes `.env`/`.env.*` and checks `git ls-files` for leaks.
+pub fn check_gitignore_and_env(root: str, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    match ssn.read_text_safe(ssn.join_path(root, ".gitignore"), 262144u64) {
+        .Some(gi) => {
+            let lines = ssn_core.split_lines_lf(gi)
+            let has_env = false
+            let has_env_star = false
+            let i = 0u64
+            while i < lines.len() {
+                let t = std.text.trim(lines[i])
+                if t == ".env" { has_env = true }
+                if t == ".env.*" { has_env_star = true }
+                i = i + 1u64
+            }
+            if !has_env || !has_env_star {
+                errors.push(".gitignore must exclude both \".env\" and \".env.*\"")
+            }
+        },
+        .None => {},
+    }
+    let tracked = ssn.run_git(root, ["ls-files"])
+    if tracked.ok {
+        let files = ssn_core.split_lines_lf(tracked.stdout)
+        let i = 0u64
+        while i < files.len() {
+            let f = std.text.trim(files[i])
+            if f != "" {
+                let base = ssn_core.posix_basename(f)
+                if (base == ".env" || std.text.starts_with(base, ".env.")) && base != ".env.example" {
+                    errors.push(std.text.concat("Secret leak risk: Environment file tracked by Git: ", f))
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+/// Scans a single non-binary file for hygiene and Markdown safety.
+pub fn inspect_file(
+    root: str,
+    rel: str,
+    project_limit: u64,
+    mut seen: Set<str>,
+    mut errors: Vec<str>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    if seen.contains(rel) || rel == ".env" || rel == ".env.example" { return }
+    seen.insert(rel.clone())
+    let ext = ssn.file_ext_lower(rel)
+    if is_binary_ext(ext) { return }
+    let full = ssn.join_path(root, rel)
+    let content = match ssn.read_text_safe(full, 2097152u64) { .Some(s) => s, .None => { return } }
+    let is_md = ext == ".md" || ext == ".mdx" || ext == ".mdc"
+    let is_code = is_code_ext(ext)
+    let max_lines = if ext == ".blood" { 240u64 } else { project_limit }
+    let hyg = ssn_core.scan_text_hygiene(content, is_md, is_code, max_lines)
+    let ei = 0u64
+    while ei < hyg.errors.len() { errors.push(std.text.concat(rel, std.text.concat(": ", hyg.errors[ei]))); ei = ei + 1u64 }
+    let wi = 0u64
+    while wi < hyg.warnings.len() { warnings.push(std.text.concat(rel, std.text.concat(": ", hyg.warnings[wi]))); wi = wi + 1u64 }
+    if is_md { absorb(ssn.audit_markdown_safety(full, rel, content), mut errors, mut warnings) }
+}

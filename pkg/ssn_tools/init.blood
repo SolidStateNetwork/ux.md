@@ -1,0 +1,6 @@
+namespace ssn_tools
+
+/// Package marker for SSN engineering tooling.
+pub fn version() -> str {
+    ssn_core.version()
+}

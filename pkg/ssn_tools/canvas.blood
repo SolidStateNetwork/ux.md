@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_tools.canvas
+
+/// Strict offline Content-Security-Policy header value for canvas review pages.
+pub const OFFLINE_CSP: str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+
+/// Result of loopback DNS-rebinding Host/Origin validation.
+pub struct LoopbackCheck {
+    pub ok: bool,
+    pub status: u16,
+    pub reason: str,
+}
+
+/// Persisted annotation note for a canvas review session.
+pub struct Annotation {
+    pub id: str,
+    pub kind: str,
+    pub selector: str,
+    pub comment: str,
+    pub delivered: bool,
+}
+
+/// Annotation and verdict session state persisted to JSON.
+pub struct CanvasState {
+    pub target_file: str,
+    pub status: str,
+    pub revision: u64,
+    pub annotations: Vec<Annotation>,
+    pub verdict: str,
+}
+
+priv fn is_allowed_host(h: str) -> bool {
+    let low = std.text.ascii_lower_str(h)
+    low == "127.0.0.1" || low == "localhost" || low == "[::1]" || low == "::1"
+}
+
+priv fn split_host_port(raw: str) -> Option<(str, Option<u16>)> {
+    let s = std.text.trim(raw)
+    if s == "" { return .None }
+    let host = ""
+    let port_str = ""
+    if std.text.starts_with(s, "[") {
+        match ssn_core.find_from_opt(s, "]", 1) {
+            .None => { return .None }
+            .Some(rb) => {
+                host = ssn_core.slice_bytes(s, 0, rb + 1)
+                if rb + 1 < s.len() {
+                    if std.text.byte(s, rb + 1) != 58u8 { return .None }
+                    port_str = ssn_core.slice_bytes(s, rb + 2, s.len())
+                }
+            }
+        }
+    } else {
+        match (try std.text.split_once(s, ":")) {
+            .Err(_) => { host = s }
+            .Ok(p) => { host = p.before; port_str = p.after }
+        }
+    }
+    if port_str == "" { return .Some((host, .None)) }
+    let parsed: Option<u64> = try std.text.parse_u64(port_str)
+    match parsed {
+        .None => .None,
+        .Some(n) => if n >= 1 && n <= 65535 { .Some((host, .Some(n.to_u16()))) } else { .None },
+    }
+}
+
+priv fn origin_host(origin: str) -> Option<str> {
+    let s = std.text.trim(origin)
+    if s == "" { return .None }
+    match (try std.text.split_once(s, "://")) {
+        .Err(_) => .None,
+        .Ok(p) => {
+            let rest = match (try std.text.split_once(p.after, "/")) {
+                .Ok(q) => q.before,
+                .Err(_) => p.after,
+            }
+            match split_host_port(rest) {
+                .Some((h, _)) => .Some(h),
+                .None => .None,
+            }
+        }
+    }
+}
+
+/// Validates HTTP `Host` and optional `Origin` headers against loopback DNS-rebinding attacks.
+pub fn validate_loopback_request(host: str, origin: str, expected_port: u16) -> LoopbackCheck {
+    match split_host_port(host) {
+        .None => { return LoopbackCheck { ok: false, status: 421u16, reason: "Blocked non-loopback Host header" } }
+        .Some((hostname, port_opt)) => {
+            if !is_allowed_host(hostname) {
+                return LoopbackCheck { ok: false, status: 421u16, reason: "Blocked non-loopback Host header" }
+            }
+            if expected_port > 0u16 {
+                match port_opt {
+                    .Some(p) => {
+                        if p != expected_port {
+                            return LoopbackCheck { ok: false, status: 421u16, reason: "Mismatched loopback Host port" }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    if std.text.trim(origin) != "" {
+        match origin_host(origin) {
+            .None => { return LoopbackCheck { ok: false, status: 403u16, reason: "Malformed Origin header" } }
+            .Some(oh) => {
+                if !is_allowed_host(oh) {
+                    return LoopbackCheck { ok: false, status: 403u16, reason: "Blocked non-loopback Origin header" }
+                }
+            }
+        }
+    }
+    LoopbackCheck { ok: true, status: 200u16, reason: "ok" }
+}
+
+/// Creates a fresh canvas review state for `target_file`.
+pub fn new_state(target_file: str) -> CanvasState {
+    CanvasState { target_file: target_file.clone(), status: "open", revision: 1u64, annotations: Vec.new(), verdict: "" }
+}
+
+/// Adds an annotation note and bumps revision.
+pub fn add_annotation(mut st: CanvasState, kind: str, selector: str, comment: str) {
+    let id = "note-${st.annotations.len() + 1}"
+    let k = if kind == "element" || kind == "text" || kind == "comment" { kind.clone() } else { "comment" }
+    st.annotations.push(Annotation { id: id, kind: k, selector: selector.clone(), comment: comment.clone(), delivered: false })
+    st.revision = st.revision + 1
+}
+
+/// Sets the human review verdict and bumps revision.
+pub fn set_verdict(mut st: CanvasState, verdict: str) {
+    st.verdict = verdict.clone()
+    st.status = if verdict != "" { "reviewed" } else { st.status }
+    st.revision = st.revision + 1
+}
+
+/// Serializes `CanvasState` to deterministic JSON.
+pub fn state_to_json(st: CanvasState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"targetFile\":"); b.push_str(ssn_tools.json_str(st.target_file))
+    b.push_str(",\"status\":"); b.push_str(ssn_tools.json_str(st.status))
+    b.push_str(",\"revision\":"); b.push_u64(st.revision)
+    b.push_str(",\"verdict\":"); b.push_str(ssn_tools.json_str(st.verdict))
+    b.push_str(",\"annotations\":[")
+    let i = 0u64
+    while i < st.annotations.len() {
+        if i > 0 { b.push_str(",") }
+        let a = st.annotations[i]
+        b.push_str("{\"id\":"); b.push_str(ssn_tools.json_str(a.id))
+        b.push_str(",\"kind\":"); b.push_str(ssn_tools.json_str(a.kind))
+        b.push_str(",\"selector\":"); b.push_str(ssn_tools.json_str(a.selector))
+        b.push_str(",\"comment\":"); b.push_str(ssn_tools.json_str(a.comment))
+        b.push_str(",\"delivered\":"); b.push_str(if a.delivered { "true" } else { "false" })
+        b.push_str("}")
+        i = i + 1
+    }
+    b.push_str("]}\n")
+    b.finish()
+}
+
+/// Writes `CanvasState` JSON to `state_path`.
+pub fn save_state(state_path: str, st: CanvasState) -> bool needs { std.sys.Fs } {
+    ssn_tools.write_ok(state_path, state_to_json(st))
+}
+
+/// Entrypoint for `ssn_tools.canvas.main`.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args = ssn_tools.cli_args()
+    if args.len() >= 2 && args[0] == "render" {
+        let spec_path = args[1]
+        let out_path = match ssn_tools.flag_val(args, "--out") { .Some(p) => p, .None => "" }
+        let raw = match ssn_tools.read_opt(spec_path) {
+            .Some(s) => s,
+            .None => {
+                ssn_tools.write_stderr("Cannot read spec file: ${spec_path}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+        let html_doc = ssn_core.render_diagram_html(raw)
+        if out_path != "" {
+            if !ssn_tools.write_ok(out_path, html_doc) {
+                ssn_tools.write_stderr("Cannot write output file: ${out_path}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+            ssn_tools.write_stdout("Rendered diagram to ${out_path} (${html_doc.len()} bytes)\n")
+        } else {
+            ssn_tools.write_stdout(html_doc)
+        }
+        return
+    }
+    ssn_tools.write_stderr("Usage: canvas render <spec> [--out <file.html>]")
+    std.sys.Process.exit(2u8)
+}

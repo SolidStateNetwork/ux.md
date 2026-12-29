@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn_core
+
+/// Checks whether `decoded` already exists in the object key list.
+priv fn key_seen(keys: Vec<str>, target: str) -> bool {
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == target { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Checks raw JSON text for duplicate object keys (RFC 8259 string-aware scan).
+/// Returns a list of human-readable error strings (empty when clean).
+pub fn check_json_no_duplicates(raw: str, label: str) -> Vec<str> {
+    let src = if raw.len() >= 3 && std.text.byte(raw, 0) == 0xEFu8
+        && std.text.byte(raw, 1) == 0xBBu8 && std.text.byte(raw, 2) == 0xBFu8 {
+        slice_bytes(raw, 3, raw.len())
+    } else { raw }
+    let errors = Vec.new()
+    let kind_stack = Vec.new()
+    let expect_stack = Vec.new()
+    let keys_stack = Vec.new()
+    let line = 1u64
+    let col = 1u64
+    let n = src.len()
+    let i = 0u64
+    while i < n {
+        let ch = std.text.byte(src, i)
+        if ch == 10u8 { line = line + 1; col = 1; i = i + 1; continue }
+        let depth = kind_stack.len()
+        if ch == 123u8 {
+            kind_stack.push(1u8)
+            expect_stack.push(true)
+            let ks: Vec<str> = Vec.new()
+            keys_stack.push(move ks)
+        } else if ch == 91u8 {
+            kind_stack.push(2u8)
+            expect_stack.push(false)
+            let ks: Vec<str> = Vec.new()
+            keys_stack.push(move ks)
+        } else if ch == 125u8 || ch == 93u8 {
+            if depth > 0 {
+                let _ = try kind_stack.pop()
+                let _ = try expect_stack.pop()
+                let _ = try keys_stack.pop()
+            }
+        } else if ch == 44u8 && depth > 0 && kind_stack[depth - 1] == 1u8 {
+            expect_stack[depth - 1] = true
+        } else if ch == 34u8 {
+            let key_line = line
+            let key_col = col
+            let j = i + 1
+            while j < n {
+                let c = std.text.byte(src, j)
+                if c == 10u8 { line = line + 1; col = 0 }
+                if c == 92u8 { j = j + 2; col = col + 2; continue }
+                if c == 34u8 { break }
+                j = j + 1
+                col = col + 1
+            }
+            let decoded = slice_bytes(src, i + 1, j)
+            if depth > 0 && kind_stack[depth - 1] == 1u8 && expect_stack[depth - 1] {
+                let k = j + 1
+                while k < n && is_ws(std.text.byte(src, k)) { k = k + 1 }
+                if k < n && std.text.byte(src, k) == 58u8 {
+                    if key_seen(keys_stack[depth - 1], decoded) {
+                        let b = std.text.Builder.new()
+                        b.push_str("Duplicate JSON key \"")
+                        b.push_str(decoded)
+                        b.push_str("\" in ")
+                        b.push_str(label)
+                        b.push_str(" at ")
+                        b.push_u64(key_line)
+                        b.push_str(":")
+                        b.push_u64(key_col)
+                        errors.push(b.finish())
+                    } else {
+                        keys_stack[depth - 1].push(decoded)
+                    }
+                    expect_stack[depth - 1] = false
+                }
+            }
+            col = col + 1
+            i = j + 1
+            continue
+        }
+        col = col + 1
+        i = i + 1
+    }
+    errors
+}

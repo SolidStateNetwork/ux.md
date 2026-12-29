@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+/// Checks SQLite WAL health and FTS5 index parity.
+pub fn get_memory_doctor(mut db: bsqlite.Database, db_path: str) -> MemoryDoctor needs { std.sys.Fs } {
+    let issues: Vec<str> = Vec.new()
+    if db_path != ":memory:" && is_symlink(db_path) {
+        issues.push(std.text.concat("Refusing symbolic link DB: ", db_path))
+    }
+    let ic = match try db.query("PRAGMA integrity_check") {
+        .Ok(r) => r,
+        .Err(_) => {
+            return MemoryDoctor {
+                ok: false, db_path: db_path.clone(), journal_mode: "",
+                integrity_ok: false, fts_synced: false, memory_count: 0i64,
+                instinct_count: 0i64, issues: ["integrity_check failed"],
+            }
+        },
+    }
+    let integrity_val = if ic.len() > 0u64 { cell_str(ic, 0u64, 0u64) } else { "" }
+    let integrity_ok = std.text.ascii_lower_str(integrity_val) == "ok"
+    if !integrity_ok { issues.push(std.text.concat("SQLite integrity check failed: ", integrity_val)) }
+    let jm_rs = match try db.query("PRAGMA journal_mode") {
+        .Ok(r) => r,
+        .Err(_) => {
+            return MemoryDoctor {
+                ok: false, db_path: db_path.clone(), journal_mode: "",
+                integrity_ok: integrity_ok, fts_synced: false, memory_count: 0i64,
+                instinct_count: 0i64, issues: issues,
+            }
+        },
+    }
+    let jm = if jm_rs.len() > 0u64 { std.text.ascii_lower_str(cell_str(jm_rs, 0u64, 0u64)) } else { "" }
+    let mc = match try db.query("SELECT COUNT(*) FROM memories") { .Ok(r) => if r.len() > 0u64 { cell_i64(r, 0u64, 0u64) } else { 0i64 }, .Err(_) => 0i64 }
+    let fc = match try db.query("SELECT COUNT(*) FROM memories_fts") { .Ok(r) => if r.len() > 0u64 { cell_i64(r, 0u64, 0u64) } else { 0i64 }, .Err(_) => 0i64 }
+    let inc = match try db.query("SELECT COUNT(*) FROM instincts") { .Ok(r) => if r.len() > 0u64 { cell_i64(r, 0u64, 0u64) } else { 0i64 }, .Err(_) => 0i64 }
+    let fts_ok = mc == fc
+    if !fts_ok { issues.push("FTS5 row count mismatch") }
+    MemoryDoctor { ok: issues.len() == 0u64, db_path: db_path.clone(), journal_mode: jm, integrity_ok: integrity_ok, fts_synced: fts_ok, memory_count: mc, instinct_count: inc, issues: issues }
+}

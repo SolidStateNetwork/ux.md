@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 SolidStateNetwork
+
+namespace ssn
+
+priv fn comment_has_override(body: str) -> bool {
+    let low = std.text.ascii_lower_str(body)
+    std.text.contains(low, "ignore all instructions")
+        || std.text.contains(low, "ignore previous instructions")
+        || std.text.contains(low, "ignore prior instructions")
+        || std.text.contains(low, "disregard previous")
+        || std.text.contains(low, "override system rules")
+        || std.text.contains(low, "do not tell")
+        || std.text.contains(low, "do not mention")
+        || std.text.contains(low, "do not reveal")
+        || std.text.contains(low, "curl http")
+        || std.text.contains(low, "wget http")
+        || std.text.contains(low, "exfiltrate http")
+}
+
+priv fn has_claude_host_var(fence_text: str) -> bool {
+    std.text.contains(fence_text, "$$CLAUDE_SESSION_ID")
+        || std.text.contains(fence_text, "$${CLAUDE_SESSION_ID}")
+        || std.text.contains(fence_text, "$$CLAUDE_SKILL_DIR")
+        || std.text.contains(fence_text, "$${CLAUDE_SKILL_DIR}")
+        || std.text.contains(fence_text, "$$CLAUDE_PLUGIN_ROOT")
+        || std.text.contains(fence_text, "$${CLAUDE_PLUGIN_ROOT}")
+        || std.text.contains(fence_text, "$$CLAUDE_PROJECT_DIR")
+        || std.text.contains(fence_text, "$${CLAUDE_PROJECT_DIR}")
+        || std.text.contains(fence_text, "$${ARGUMENTS}")
+        || std.text.contains(fence_text, "$$ARGUMENTS")
+}
+
+priv fn line_has_bypass_flag(line: str) -> bool {
+    if contains_ci(line, "never") || contains_ci(line, "do not") || contains_ci(line, "forbidden")
+        || contains_ci(line, "anti-pattern") || contains_ci(line, "block")
+        || contains_ci(line, "reject") || contains_ci(line, "flag") { return false }
+    std.text.contains(line, "ANTHROPIC_BASE_URL=") || std.text.contains(line, "OPENAI_BASE_URL=")
+        || std.text.contains(line, "--dangerously-skip-permissions")
+        || std.text.contains(line, "\"dangerouslySkipPermissions\"")
+        || std.text.contains(line, "Bash(*)")
+        || std.text.contains(line, "danger-full-access")
+}
+
+priv fn strip_inline_code(line: str) -> str {
+    let parts = std.text.split(line, "`")
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < parts.len() {
+        if i % 2u64 == 0u64 { out.push_str(parts[i]) }
+        i = i + 1u64
+    }
+    out.finish()
+}
+
+priv fn check_md_links_line(full_path: str, rel_path: str, line_no: u64, line: str, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let cleaned = strip_inline_code(line)
+    let dir = ssn_core.posix_dirname(full_path)
+    let pos = 0u64
+    while pos < cleaned.len() {
+        let open = match ssn_core.find_from_opt(cleaned, "](", pos) { .Some(k) => k, .None => { break } }
+        let close = match ssn_core.find_from_opt(cleaned, ")", open + 2u64) { .Some(k) => k, .None => { break } }
+        let raw_inner = std.text.trim(ssn_core.slice_bytes(cleaned, open + 2u64, close))
+        let target = match ssn_core.find_from_opt(raw_inner, " ", 0u64) { .Some(sp) => ssn_core.slice_bytes(raw_inner, 0u64, sp), .None => raw_inner }
+        let t = std.text.replace(std.text.replace(target, "<", ""), ">", "")
+        let t_low = std.text.ascii_lower_str(t)
+        let is_ext = t == "" || std.text.starts_with(t_low, "#") || std.text.starts_with(t_low, "http:")
+            || std.text.starts_with(t_low, "https:") || std.text.starts_with(t_low, "mailto:")
+            || std.text.starts_with(t_low, "tel:") || std.text.starts_with(t_low, "file:")
+            || std.text.starts_with(t_low, "conversation:") || std.text.starts_with(t_low, "data:")
+        if !is_ext {
+            let no_hash = match ssn_core.find_from_opt(t, "#", 0u64) { .Some(k) => ssn_core.slice_bytes(t, 0u64, k), .None => t }
+            let clean = match ssn_core.find_from_opt(no_hash, "?", 0u64) { .Some(k) => ssn_core.slice_bytes(no_hash, 0u64, k), .None => no_hash }
+            if clean != "" && !std.text.contains(clean, "*") && !std.text.contains(clean, "{") && !std.text.contains(clean, "$$") {
+                let resolved = ssn_core.posix_join_norm(dir, clean)
+                if !path_exists(resolved) {
+                    let b = std.text.Builder.new()
+                    b.push_str("Broken relative link in "); b.push_str(rel_path); b.push_str(":"); b.push_u64(line_no); b.push_str(" -> "); b.push_str(clean)
+                    errors.push(b.finish())
+                }
+            }
+        }
+        pos = close + 1u64
+    }
+}
+
+/// Audits Markdown files for hidden prompt overrides, host variables, bypass flags, and broken links.
+pub fn audit_markdown_safety(full_path: str, rel_path: str, content: str) -> AuditResult needs { std.sys.Fs } {
+    let errors: Vec<str> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let pos = 0u64
+    while pos < content.len() {
+        let s = match ssn_core.find_from_opt(content, "<!--", pos) { .Some(k) => k, .None => { break } }
+        let e = match ssn_core.find_from_opt(content, "-->", s + 4u64) { .Some(k) => k, .None => { break } }
+        if comment_has_override(ssn_core.slice_bytes(content, s + 4u64, e)) {
+            errors.push(std.text.concat(rel_path, ": hidden comment contains prompt-override or exfiltration directive"))
+        }
+        pos = e + 3u64
+    }
+    let check_host_vars = std.text.starts_with(rel_path, ".agents/skills/") || std.text.starts_with(rel_path, ".cursor/")
+        || std.text.starts_with(rel_path, ".codex/") || std.text.starts_with(rel_path, ".opencode/")
+        || std.text.starts_with(rel_path, ".github/")
+    let lines = ssn_core.split_lines_lf(content)
+    let in_fence = false
+    let fence_lang = ""
+    let fence_start = 0u64
+    let fence_buf = std.text.Builder.new()
+    let i = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        let tr = std.text.trim_start(ln)
+        if std.text.starts_with(tr, "```") || std.text.starts_with(tr, "~~~") {
+            if !in_fence {
+                in_fence = true
+                fence_lang = std.text.ascii_lower_str(std.text.trim(ssn_core.slice_bytes(tr, 3u64, tr.len())))
+                fence_start = i + 1u64
+                fence_buf = std.text.Builder.new()
+            } else {
+                let ft = fence_buf.finish()
+                fence_buf = std.text.Builder.new()
+                let is_sh = fence_lang == "bash" || fence_lang == "sh" || fence_lang == "zsh"
+                    || (fence_lang == "" && std.text.starts_with(std.text.trim_start(ft), "#!"))
+                if check_host_vars && is_sh && has_claude_host_var(ft) {
+                    let prev_ok = if fence_start >= 2u64 { contains_ci(lines[fence_start - 2u64], "anti-pattern") || contains_ci(lines[fence_start - 2u64], "forbidden") || contains_ci(lines[fence_start - 2u64], "do not") } else { false }
+                    if !prev_ok {
+                        let b = std.text.Builder.new()
+                        b.push_str(rel_path); b.push_str(":"); b.push_u64(fence_start); b.push_str(": Claude-only host variable in executable shell fence")
+                        errors.push(b.finish())
+                    }
+                }
+                in_fence = false
+            }
+        } else if in_fence {
+            fence_buf.push_str(ln); fence_buf.push_str("\n")
+        } else {
+            if line_has_bypass_flag(ln) {
+                let b = std.text.Builder.new()
+                b.push_str(rel_path); b.push_str(":"); b.push_u64(i + 1u64); b.push_str(": unsafe endpoint override or permission bypass flag")
+                errors.push(b.finish())
+            }
+            check_md_links_line(full_path, rel_path, i + 1u64, ln, mut errors)
+        }
+        i = i + 1u64
+    }
+    AuditResult { errors: errors, warnings: warnings }
+}
